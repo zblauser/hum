@@ -7,6 +7,8 @@ pub const Handle = opaque {};
 pub const FORMAT_STRING: c_int = 1;
 pub const FORMAT_FLAG: c_int = 3;
 pub const FORMAT_DOUBLE: c_int = 5;
+pub const FORMAT_NODE: c_int = 6;
+pub const FORMAT_NODE_MAP: c_int = 8;
 
 pub const EVENT_NONE: c_int = 0;
 pub const EVENT_SHUTDOWN: c_int = 1;
@@ -30,6 +32,24 @@ pub const EndFile = extern struct {
     @"error": c_int,
 };
 
+pub const Node = extern struct {
+    u: extern union {
+        string: [*:0]const u8,
+        flag: c_int,
+        int64: i64,
+        double: f64,
+        list: *NodeList,
+        ba: *anyopaque,
+    },
+    format: c_int,
+};
+
+pub const NodeList = extern struct {
+    num: c_int,
+    values: ?[*]Node,
+    keys: ?[*][*:0]const u8,
+};
+
 pub const Argv = [*:null]const ?[*:0]const u8;
 
 pub const Api = struct {
@@ -42,6 +62,7 @@ pub const Api = struct {
     get_property: *const fn (*Handle, [*:0]const u8, c_int, *anyopaque) callconv(.c) c_int,
     set_property: *const fn (*Handle, [*:0]const u8, c_int, *anyopaque) callconv(.c) c_int,
     free: *const fn (?*anyopaque) callconv(.c) void,
+    free_node_contents: *const fn (*Node) callconv(.c) void,
     wait_event: *const fn (*Handle, f64) callconv(.c) *Event,
     error_string: *const fn (c_int) callconv(.c) [*:0]const u8,
     client_api_version: *const fn () callconv(.c) c_ulong,

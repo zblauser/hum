@@ -19,13 +19,24 @@ zig 0.17, single binary
 - outbound calls only: never listens on a socket
 
 ## version
-<b>v0.1.10</b> 32-bit linux, runs in iSH
-- **32-bit builds**: `linux-x86-musl` (alpine, and iSH on iPhone/iPad) and `linux-armv7` (raspberry pi os)
-- fix: two spots assumed 64-bit and broke 32-bit builds (mp4 tag reader, cover visualizer)
-- iSH has no audio device yet, so there it searches and browses but doesn't play
+<b>v0.1.11</b> linux crash fix, clearer cover art
+- fix: the TUI crashed as soon as a track played on linux with mpv 0.38 or older (debian 12, ubuntu 22.04/24.04, alpine 3.20 and older)
+- **cover**: two-level dither, so midtones come out as dim dots and highlights stay bright. covers are no longer inverted or over-contrasted
+- now playing shows `‖ paused` / `► playing` (the old symbols could draw as emoji). the arc under it is shorter and holds still while paused
+- key hints that don't fit drop whole keys instead of cutting one in half
+- `spectrum=off` turns off the audio analysis behind the visualizers, for slow or emulated machines
+- linux without a sound server goes straight to alsa instead of stalling, and the musl build runs on older alpine too
+- fix: `hum <file|url>` that can't play says so and exits instead of hanging
+- fix: hand-edited playlist and history files can't push escape codes to the terminal
 
 <details>
 <summary>previous</summary><br>
+
+<b>v0.1.10</b><br>
+32-bit linux, runs in iSH
+- **32-bit builds**: `linux-x86-musl` (alpine, and iSH on iPhone/iPad) and `linux-armv7` (raspberry pi os)
+- fix: two spots assumed 64-bit and broke 32-bit builds (mp4 tag reader, cover visualizer)
+- iSH has no audio device yet, so there it searches and browses but doesn't play
 
 <b>v0.1.9</b><br>
 a real spectrum, dithered visualizers, and windows
@@ -35,7 +46,7 @@ a real spectrum, dithered visualizers, and windows
 - `cover` uses youtube's full-size art and sharpens it at your terminal's size
 - the visualizer's name shows for a moment when you switch, then gets out of the way
 - the bars under now playing are an electric arc that crackles with the spectrum
-- **mouse**: click any key hint at the bottom to press it. click `▶ playing` to pause, the title to open the visualizer, `next ▸` to skip, the volume bar to set it; scroll over now playing for volume
+- **mouse**: click any key hint at the bottom to press it. click `► playing` to pause, the title to open the visualizer, `next ▸` to skip, the volume bar to set it; scroll over now playing for volume
 - **lyrics** (`Ctrl+K`), **radio** from any song (`R`), autoplay when the queue runs out (`autoplay=off` to stop it)
 - **gapless** playback and `replaygain=track|album`
 - results drill in: artist → album → tracks, `show all` rows, `more results` loads the next page, `h`/`esc` goes back one level
@@ -235,7 +246,8 @@ made an effort to use commands that felt fairly intuitive
 - `$XDG_DATA_HOME/hum/log` - timestamped failures (search/album/stream) with the underlying error and any `curl`/`yt-dlp` stderr. check here first when something says `(see log)`.
 - `$XDG_DATA_HOME/hum/playlists` - saved playlists: `[name]` header, then one `target⇥title⇥artist⇥kind⇥source⇥duration` line per track (`target` is a video id, or a path for local files). tab-separated, editable by hand. files written by older versions still load.
 - `$XDG_CACHE_HOME/hum/library` - the local index. rebuildable. delete it and `hum library scan`. rows are reused when a file's mtime and size are unchanged, so a rescan only re-reads what actually changed.
-- `$XDG_CONFIG_HOME/hum/config` - `key=value` settings (theme, volume, `scope=both|youtube|library`, `filter=all|songs|videos|albums|artists`, `music_dir`, `visualizer`, `mouse=off`, `splash=off`, `gapless=off`, `replaygain=track|album`, `autoplay=off`).
+- `$XDG_CONFIG_HOME/hum/config` - `key=value` settings (theme, volume, `scope=both|youtube|library`, `filter=all|songs|videos|albums|artists`, `music_dir`, `visualizer`, `mouse=off`, `splash=off`, `gapless=off`, `replaygain=track|album`, `autoplay=off`, `spectrum=off`).
+- `spectrum=off` skips the audio analysis behind the visualizers (they sit still). for slow or emulated machines where it costs more CPU than they have.
 - windows: config and visualizers under `%APPDATA%\hum`, everything else under `%LOCALAPPDATA%\hum`.
 - `$XDG_CONFIG_HOME/hum/visualizers/*.vis` - your own visualizers. header lines `name`, `fps` (1-30), `speed` (`fixed`/`level`), `color` (`level`/`dim`/`accent`/`strong`), then frames separated by `---` lines. up to 32 files, 64KB each; a file that doesn't parse is skipped and noted in the log
 - history is just newline delimited text - `grep`/`cat` it, or seed it so the TUI autocompletes your favorites from the first keystroke:

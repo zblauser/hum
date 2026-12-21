@@ -603,25 +603,33 @@ fn shadeWith(cv: *Canvas, ctx: anytype, comptime sample: fn (@TypeOf(ctx), f32, 
     };
 }
 
+const DIM_LEVEL = 0.5;
+
 fn diffuse(cv: *Canvas, ctx: anytype, comptime sample: fn (@TypeOf(ctx), f32, f32) f32) void {
     const DW = 1024;
     const cw = @min(cv.w, DW / 2);
     var err: [3][DW + 5]f32 = @splat(@splat(0));
     var bits: [DW / 2]u8 = undefined;
     var sum: [DW / 2]f32 = undefined;
+    var top: [DW / 2]f32 = undefined;
     for (0..cv.h) |cy| {
         @memset(bits[0..cw], 0);
         @memset(sum[0..cw], 0);
+        @memset(top[0..cw], 0);
+        for (0..4) |sy| for (0..cw * 2) |x| {
+            const v = sample(ctx, ff(x), ff(cy * 4 + sy));
+            sum[x / 2] += v;
+            top[x / 2] = @max(top[x / 2], v);
+        };
         for (0..4) |sy| {
             const back = sy & 1 == 1;
             for (0..cw * 2) |n| {
                 const x = if (back) cw * 2 - 1 - n else n;
-                const v = sample(ctx, ff(x), ff(cy * 4 + sy));
-                sum[x / 2] += v;
-                const want = v + err[0][x + 2];
-                const on = want > 0.5;
+                const q: f32 = if (top[x / 2] < DIM_LEVEL) DIM_LEVEL else 1;
+                const want = sample(ctx, ff(x), ff(cy * 4 + sy)) + err[0][x + 2];
+                const on = want > q / 2;
                 if (on) bits[x / 2] |= Canvas.DOT[sy][x & 1];
-                const e = (want - @as(f32, if (on) 1 else 0)) / 8;
+                const e = (want - @as(f32, if (on) q else 0)) / 8;
                 const ahead = if (back) x + 1 else x + 3;
                 const far = if (back) x else x + 4;
                 err[0][ahead] += e;
@@ -637,8 +645,7 @@ fn diffuse(cv: *Canvas, ctx: anytype, comptime sample: fn (@TypeOf(ctx), f32, f3
         }
         for (0..cw) |cx| {
             if (bits[cx] == 0) continue;
-            const avg = sum[cx] / 8;
-            const class: Class = if (avg > 0.72) .strong else if (avg > 0.38) .accent else .dim;
+            const class: Class = if (top[cx] < DIM_LEVEL) .dim else if (sum[cx] / 8 > 0.72) .strong else .accent;
             cv.cells[cy * cv.w + cx] = .{ .cp = 0x2800 + @as(u21, bits[cx]), .class = class };
         }
     }
@@ -924,7 +931,7 @@ fn sharpCover(cv: *Canvas, c: Cover) void {
         const next = cv.glow[(y + 1) * dw ..][0..n];
         for (1..n -| 1) |x| {
             const blur = (prev[x] + next[x] + cur[x - 1] + cur[x + 1]) / 4;
-            row[x] = std.math.clamp(cur[x] + (cur[x] - blur) * 0.8, 0, 1);
+            row[x] = std.math.clamp(cur[x] + (cur[x] - blur) * 0.5, 0, 1);
         }
         @memcpy(prev[0..n], cur[0..n]);
     }
@@ -1277,13 +1284,16 @@ test "cover dithers the art into the square, brighter pixels get more dots" {
     };
     var cv = try bufs.canvas(testing.allocator, 40, 10);
     render(&cv, COVER, &.{}, &m, .{ .paused = true }, 1, .{ .px = &px, .side = 16 });
-    var left: u32 = 0;
-    var right: u32 = 0;
+    var left: f32 = 0;
+    var right: f32 = 0;
     for (0..cv.h) |y| {
         try testing.expectEqual(@as(u21, ' '), cv.at(0, y).cp);
         try testing.expectEqual(@as(u21, ' '), cv.at(cv.w - 1, y).cp);
-        for (10..20) |x| left += @popCount(cv.at(x, y).cp -% 0x2800 & 0xff);
-        for (20..30) |x| right += @popCount(cv.at(x, y).cp -% 0x2800 & 0xff);
+        for (10..30) |x| {
+            const cell = cv.at(x, y);
+            const lit = ff(@popCount(cell.cp -% 0x2800 & 0xff)) * @as(f32, if (cell.class == .dim) DIM_LEVEL else 1);
+            if (x < 20) left += lit else right += lit;
+        }
     }
     try testing.expect(right > left * 2);
 }
@@ -1319,6 +1329,22 @@ test "rain falls: the same column keeps its drop and moves it down" {
     cv = try bufs.canvas(testing.allocator, 13, 7);
     render(&cv, indexOf("rain", &.{}).?, &.{}, &m, loud, 2, .{});
     try testing.expect(m.rain > before and m.rain - before < 1);
+}
+
+test "cover fills a flat midtone with dim dots instead of scattering bright ones" {
+    var bufs: Buffers = .{};
+    defer bufs.deinit(testing.allocator);
+    var m: Motion = .{};
+    const px: [16 * 16]u8 = @splat(77);
+    var cv = try bufs.canvas(testing.allocator, 40, 10);
+    render(&cv, COVER, &.{}, &m, .{ .paused = true }, 1, .{ .px = &px, .side = 16 });
+    var dots: u32 = 0;
+    for (2..8) |y| for (14..26) |x| {
+        const cell = cv.at(x, y);
+        try testing.expect(cell.class == .dim);
+        dots += @popCount(cell.cp -% 0x2800 & 0xff);
+    };
+    try testing.expect(dots > 6 * 12 * 8 / 2);
 }
 
 test "cover without art says why in the middle of the canvas" {

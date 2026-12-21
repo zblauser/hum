@@ -39,15 +39,15 @@ pub fn load(arena: std.mem.Allocator, file_path: []const u8) ![]Entry {
         if (line.len == 0) continue;
         if (line[0] == '[' and line[line.len - 1] == ']') {
             if (name) |n| try out.append(arena, .{ .name = n, .tracks = try tracks.toOwnedSlice(arena) });
-            name = line[1 .. line.len - 1];
+            name = try txt.sanitize(arena, line[1 .. line.len - 1]);
             continue;
         }
         if (name == null) continue;
         var f = std.mem.splitScalar(u8, line, '\t');
         const target = f.next() orelse continue;
-        const title = f.next() orelse continue;
-        const artist = f.next() orelse "";
-        const kind = f.next() orelse "Song";
+        const title = try txt.sanitize(arena, f.next() orelse continue);
+        const artist = try txt.sanitize(arena, f.next() orelse "");
+        const kind = try txt.sanitize(arena, f.next() orelse "Song");
         const source = track_mod.sourceByName(f.next() orelse "");
         const duration = track_mod.parseDuration(f.next() orelse "");
         try tracks.append(arena, .{
@@ -229,6 +229,22 @@ test "save neutralizes tabs and newlines that would forge rows" {
     try testing.expectEqual(@as(usize, 1), back.len);
     try testing.expectEqual(@as(usize, 1), back[0].tracks.len);
     try testing.expectEqualStrings("evil title [injected] xyz fake artist Song", back[0].tracks[0].title);
+}
+
+test "load strips escapes and bidi controls from a hand-edited file" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p = try tmpPath(a);
+    defer _ = c.unlink(p.ptr);
+    try fsutil.writeFile(a, p, "[mix\x1b]2;x\x07]\nabc\tred\x1b[31mtitle\u{202e}evil\tart\x1b[0mist\tSong\tyoutube\t60\n");
+
+    const got = try load(a, p);
+    try testing.expectEqualStrings("mix ]2;x ", got[0].name);
+    try testing.expectEqualStrings("red [31mtitleevil", got[0].tracks[0].title);
+    try testing.expectEqualStrings("art [0mist", got[0].tracks[0].artist);
+    try testing.expectEqualStrings("abc", got[0].tracks[0].video_id);
 }
 
 test "load reads pre-v0.1.7 four-column rows as youtube tracks" {

@@ -51,33 +51,7 @@ fn decode(gpa: std.mem.Allocator, io: std.Io, input: []const u8, filter: []const
 
 fn finish(px: []u8) []u8 {
     stretch(px);
-    lightOnDark(px);
-    equalize(px);
     return px;
-}
-
-fn equalize(px: []u8) void {
-    var hist: [256]usize = @splat(0);
-    for (px) |p| hist[p] += 1;
-    var total: usize = 0;
-    for (&hist) |*n| {
-        n.* = @min(n.*, px.len / 64);
-        total += n.*;
-    }
-    var map: [256]u8 = undefined;
-    var acc: usize = 0;
-    for (&map, hist, 0..) |*m, n, i| {
-        m.* = @intCast((i + acc * 255 / total) / 2);
-        acc += n;
-    }
-    for (px) |*p| p.* = map[p.*];
-}
-
-fn lightOnDark(px: []u8) void {
-    var sum: usize = 0;
-    for (px) |p| sum += p;
-    if (sum / px.len < 140) return;
-    for (px) |*p| p.* = 255 - p.*;
 }
 
 fn stretch(px: []u8) void {
@@ -118,23 +92,4 @@ test "stretch leaves a flat image alone" {
     var px: [64]u8 = @splat(128);
     stretch(&px);
     try std.testing.expectEqual(@as(u8, 128), px[0]);
-}
-
-test "a mostly white cover is drawn as light on dark" {
-    var px: [100]u8 = @splat(240);
-    px[0] = 10;
-    lightOnDark(&px);
-    try std.testing.expectEqual(@as(u8, 15), px[1]);
-    try std.testing.expectEqual(@as(u8, 245), px[0]);
-    var dark: [100]u8 = @splat(20);
-    lightOnDark(&dark);
-    try std.testing.expectEqual(@as(u8, 20), dark[0]);
-}
-
-test "equalize lifts detail without turning a black background gray" {
-    var px: [1000]u8 = @splat(0);
-    for (px[0..200], 0..) |*p, i| p.* = @intCast(40 + i % 40);
-    equalize(&px);
-    try std.testing.expectEqual(@as(u8, 0), px[999]);
-    try std.testing.expect(px[39] - px[0] > 80);
 }

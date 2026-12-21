@@ -41,6 +41,7 @@ const TICK_MS_VIS: i32 = vis.TICK_MS;
 const VIS_LABEL_TICKS: u64 = 2000 / vis.TICK_MS;
 const MAX_FLIPBOOKS = 32;
 const QUEUE_PANEL_COLS = 30;
+const STRIP_COLS = 48;
 const MOUSE_ON = "\x1b[?1000h\x1b[?1006h";
 const MOUSE_OFF = "\x1b[?1006l\x1b[?1000l";
 const WHEEL_ROWS = 2;
@@ -269,6 +270,7 @@ pub fn run(
         if (config.loadKey(arena, state.config_path, .mouse)) |m| state.mouse = !std.mem.eql(u8, m, "off");
         if (config.loadKey(arena, state.config_path, .gapless)) |g| state.pl_opts.gapless = !std.mem.eql(u8, g, "off");
         if (config.loadKey(arena, state.config_path, .replaygain)) |r| state.pl_opts.replaygain = replaygainMode(r);
+        if (config.loadKey(arena, state.config_path, .spectrum)) |sp| state.pl_opts.spectrum = !std.mem.eql(u8, sp, "off");
         if (config.loadKey(arena, state.config_path, .autoplay)) |ap| state.autoplay = !std.mem.eql(u8, ap, "off");
     }
     if (state.mouse) term.writeAll(MOUSE_ON) catch {};
@@ -1180,7 +1182,7 @@ fn runSearch(gpa: std.mem.Allocator, io: std.Io, state: *State) !void {
     state.sel_track = 0;
     state.scroll_track = 0;
     state.phase = .results;
-    state.status = "↑↓/jk pick · g/G ⌂⌃ · ⏎/l play or open · h back";
+    state.status = "↑↓/jk pick · g/G top/end · ⏎/l play or open · h back";
 }
 
 fn resetSearch(state: *State) std.mem.Allocator {
@@ -2223,8 +2225,8 @@ fn drawQueue(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, rows: usize, 
     var buf: [512]u8 = undefined;
     while (idx < end) : (idx += 1) {
         const t = state.queue[idx];
-        const mark = if (idx == state.queue_idx) "▶ " else "  ";
-        const label = std.fmt.bufPrint(&buf, "{s}{s}  — {s}", .{ mark, t.title, t.artist }) catch t.title;
+        const mark = if (idx == state.queue_idx) "► " else "  ";
+        const label = std.fmt.bufPrint(&buf, "{s}{s} — {s}", .{ mark, t.title, t.artist }) catch t.title;
         const tag = if (t.source == .youtube) " [yt]" else " [local]";
         try drawListRow(w, th, inner, label, tag, idx == state.queue_sel);
     }
@@ -2289,7 +2291,7 @@ fn playQueueCurrent(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io
 
     try p.loadUrl(arena, url, try t.mediaTitle(arena));
     state.connecting = false;
-    state.status = "playing";
+    state.status = "";
 }
 
 fn replaygainMode(v: []const u8) [:0]const u8 {
@@ -2401,7 +2403,7 @@ fn tookNext(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, state:
     const t = state.queue[ni.?];
     state.queue_idx = ni.?;
     state.now_track = t;
-    state.status = "playing";
+    state.status = "";
     if (state.pl) |p| try p.setTitle(arena, try t.mediaTitle(arena));
 }
 
@@ -2426,7 +2428,7 @@ fn queueAdvance(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, st
         if (state.pl) |p| {
             p.stop();
             state.now_track = null;
-            state.status = "queue end";
+            state.status = "end of queue";
         }
         return;
     }
@@ -2765,9 +2767,20 @@ fn drawVisView(gpa: std.mem.Allocator, state: *State, width: usize, height: usiz
 }
 
 fn drawHint(w: *std.Io.Writer, th: theme_mod.Theme, state: *State, hint: []const u8, width: usize, height: usize) !void {
-    state.hint = truncateCols(hint, width -| 1);
+    state.hint = fitHint(hint, width -| 1);
     state.hint_row = height -| 1;
     try w.print("{s} {s}{s}\x1b[K", .{ th.dim, state.hint, th.reset });
+}
+
+fn fitHint(hint: []const u8, cols: usize) []const u8 {
+    if (visibleCols(hint) <= cols) return hint;
+    var end: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, hint, at, " · ")) |sep| : (at = sep + 1) {
+        if (visibleCols(hint[0..sep]) > cols) break;
+        end = sep;
+    }
+    return if (end > 0) hint[0..end] else truncateCols(hint, cols);
 }
 
 fn hintKeyAt(hint: []const u8, col: usize) ?Key {
@@ -2883,7 +2896,7 @@ fn drawQueuePanelRow(w: *std.Io.Writer, th: theme_mod.Theme, cols: usize, y: usi
             const t = state.queue[qi];
             const playing = qi == state.queue_idx;
             if ((y - 1) % 2 == 0) {
-                const mark = if (playing) "▶ " else "  ";
+                const mark = if (playing) "► " else "  ";
                 const title = truncateCols(t.title, room -| 2);
                 try w.print("{s}{s}{s}{s}{s}{s}", .{ th.accent_strong, mark, th.reset, if (playing) th.bold else "", title, th.reset });
                 used = 2 + visibleCols(title);
@@ -3106,7 +3119,7 @@ fn drawTyping(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, rows: usize,
         } else if (idx < pls.len + state.local_hits.len) {
             const t = state.local_hits[idx - pls.len];
             var row_buf: [512]u8 = undefined;
-            const label = std.fmt.bufPrint(&row_buf, "{s}  — {s}", .{ t.title, t.artist }) catch t.title;
+            const label = std.fmt.bufPrint(&row_buf, "{s} — {s}", .{ t.title, t.artist }) catch t.title;
             try drawListRow(w, th, inner, label, " [local]", selected);
         } else {
             try drawListRow(w, th, inner, state.suggestions[idx - pls.len - state.local_hits.len], "", selected);
@@ -3174,7 +3187,7 @@ fn drawResults(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, rows: usize
 
         const head_cols: usize = 2;
         const remaining = room -| head_cols;
-        const sep: []const u8 = if (t.artist.len > 0) "  — " else "";
+        const sep: []const u8 = if (t.artist.len > 0) " — " else "";
         const sep_cols = visibleCols(sep);
 
         var kind_buf: [16]u8 = undefined;
@@ -3246,21 +3259,21 @@ fn drawNowPlaying(gpa: std.mem.Allocator, w: *std.Io.Writer, th: theme_mod.Theme
     const connecting = state.connecting;
     const paused = pl.isPaused();
 
-    const state_txt = if (connecting) "⟳ connecting…" else if (paused) "⏸ paused" else "▶ playing";
+    const state_txt = if (connecting) "⟳ connecting…" else if (paused) "‖ paused" else "► playing";
     const rep = switch (state.repeat) {
         .off => "",
         .track => " ↻track",
         .queue => " ↻queue",
     };
     var lbl_buf: [64]u8 = undefined;
-    const label = std.fmt.bufPrint(&lbl_buf, " {s}{s} ", .{ state_txt, rep }) catch " ▶ ";
+    const label = std.fmt.bufPrint(&lbl_buf, " {s}{s} ", .{ state_txt, rep }) catch " ► ";
     state.np_label_cols = visibleCols(label);
     try boxTop(w, th, inner, label);
 
     {
         try w.print("{s}│{s} ", .{ th.accent, th.reset });
         const room = inner -| 1;
-        const sep = "  — ";
+        const sep = " — ";
         const fit = fitTitleArtist(t.title, t.artist, room, visibleCols(sep));
         try w.print("{s}{s}{s}", .{ th.bold, fit.title, th.reset });
         try w.print("{s}{s}{s}{s}", .{ th.dim, sep, fit.artist, th.reset });
@@ -3290,7 +3303,7 @@ fn drawNowPlaying(gpa: std.mem.Allocator, w: *std.Io.Writer, th: theme_mod.Theme
         const time_str = if (muted)
             std.fmt.bufPrint(&time_buf, "  {s} / {s}  vol {s} mute", .{ fmtTime(&pos_buf, pos), fmtTime(&dur_buf, dur), vw.buffered() }) catch ""
         else
-            std.fmt.bufPrint(&time_buf, "  {s} / {s}  vol {s} {d:0>3}", .{ fmtTime(&pos_buf, pos), fmtTime(&dur_buf, dur), vw.buffered(), vol }) catch "";
+            std.fmt.bufPrint(&time_buf, "  {s} / {s}  vol {s} {d:>3}", .{ fmtTime(&pos_buf, pos), fmtTime(&dur_buf, dur), vw.buffered(), vol }) catch "";
         const time_cols = visibleCols(time_str);
 
         const bar_room = room -| time_cols;
@@ -3314,9 +3327,11 @@ fn drawNowPlaying(gpa: std.mem.Allocator, w: *std.Io.Writer, th: theme_mod.Theme
     if (show_bars) {
         state.np_arc_row = state.np_top + 3;
         try w.print("{s}│{s} ", .{ th.accent, th.reset });
-        var cv = try state.vis_bufs.canvas(gpa, inner -| 1, 1);
-        vis.strip(&cv, &state.vis_motion, visAudio(state), state.tick);
+        const arc_cols = @min(inner -| 1, STRIP_COLS);
+        var cv = try state.vis_bufs.canvas(gpa, arc_cols, 1);
+        vis.strip(&cv, &state.vis_motion, visAudio(state), if (pl.isPaused()) state.vis_motion.last_tick else state.tick);
         try emitCanvasRow(w, th, &cv, 0);
+        try w.splatByteAll(' ', inner -| 1 -| arc_cols);
         try w.print("{s}│{s}\r\n", .{ th.accent, th.reset });
     }
 
@@ -3338,7 +3353,7 @@ fn drawNowPlaying(gpa: std.mem.Allocator, w: *std.Io.Writer, th: theme_mod.Theme
             try w.print("{s}{s}{s}{s}", .{ th.dim, sep, fit.artist, th.reset });
             used_n += fit.cols;
         } else {
-            const msg = "queue end · esc back to search for more";
+            const msg = "end of queue";
             const shown = truncateCols(msg, text_room);
             try w.print("{s}{s}{s}", .{ th.dim, shown, th.reset });
             used_n += visibleCols(shown);
@@ -3539,6 +3554,13 @@ test "replaygain config maps onto mpv values" {
     try testing.expectEqualStrings("album", replaygainMode("album"));
     try testing.expectEqualStrings("no", replaygainMode("off"));
     try testing.expectEqualStrings("no", replaygainMode("loud"));
+}
+
+test "a hint that does not fit drops whole keys" {
+    const h = "⏎ play · a queue · ^V visualizer";
+    try testing.expectEqualStrings(h, fitHint(h, 40));
+    try testing.expectEqualStrings("⏎ play · a queue", fitHint(h, 25));
+    try testing.expectEqualStrings("⏎ pl", fitHint(h, 4));
 }
 
 test "clicking a hint presses the key under the cursor" {

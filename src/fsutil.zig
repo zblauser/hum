@@ -31,6 +31,17 @@ pub const c = struct {
     pub const F_OK: c_uint = 0;
 };
 
+fn statx(dirfd: std.c.fd_t, path: [*:0]const u8, flags: u32, mask: std.os.linux.STATX, buf: *std.os.linux.Statx) callconv(.c) c_int {
+    const e = std.os.linux.errno(std.os.linux.statx(dirfd, path, flags, mask, buf));
+    if (e == .SUCCESS) return 0;
+    std.c._errno().* = @backingInt(e);
+    return -1;
+}
+
+comptime {
+    if (builtin.os.tag == .linux and builtin.abi.isMusl()) @export(&statx, .{ .name = "statx" });
+}
+
 const READ_ALL_CAP: usize = 8 * 1024 * 1024;
 
 pub fn readFileAlloc(arena: std.mem.Allocator, file_path: []const u8) ?[]u8 {
@@ -57,7 +68,7 @@ pub fn readCappedAlloc(arena: std.mem.Allocator, file_path: []const u8, max: usi
 const APP_DIR = "hum";
 const LEGACY_DIR = "ytcli";
 
-fn exists(path: [:0]const u8) bool {
+pub fn exists(path: [:0]const u8) bool {
     return c.access(path.ptr, c.F_OK) == 0;
 }
 

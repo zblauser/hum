@@ -191,12 +191,12 @@ fn cmdPlay(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, words: 
         const tracks = try api.search(arena, gpa, io, query, 1);
         break :blk tracks[0];
     };
-    std.debug.print("▶ {s} — {s}\n", .{ t.title, t.artist });
+    std.debug.print("► {s} — {s}\n", .{ t.title, t.artist });
 
     const audio_url = try stream.resolve(gpa, io, t);
     defer gpa.free(audio_url);
 
-    var p = player.Player.init(.{}) catch |err| {
+    var p = player.Player.init(.{ .spectrum = false }) catch |err| {
         if (err != error.MpvMissing) return err;
         std.debug.print("libmpv not found: {s}\n", .{MPV_HINT});
         std.process.exit(1);
@@ -207,6 +207,10 @@ fn cmdPlay(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, words: 
         const ev = p.pollEvent();
         switch (ev) {
             .end_file, .shutdown => return,
+            .file_error => {
+                std.debug.print("playback failed: {s}\n", .{p.last_error});
+                std.process.exit(1);
+            },
             .audio_ready => restoreDefaultSignals(),
             else => std.Io.sleep(io, .fromMilliseconds(50), .awake) catch {},
         }

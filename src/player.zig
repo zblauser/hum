@@ -1,6 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 const mpv = @import("mpv.zig");
+const fsutil = @import("fsutil.zig");
 
 pub const Error = error{
     MpvMissing,
@@ -34,6 +36,17 @@ const VIS_AF = blk: {
 
 const BASIC_AF = "@vis:lavfi=[astats=metadata=1:reset=1:length=0.05]";
 
+fn soundServer() bool {
+    if (builtin.os.tag != .linux or std.c.getenv("PULSE_SERVER") != null) return true;
+    const run = std.c.getenv("XDG_RUNTIME_DIR") orelse return false;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    for ([_][]const u8{ "pulse/native", "pipewire-0" }) |sock| {
+        const p = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ std.mem.span(run), sock }, 0) catch continue;
+        if (fsutil.exists(p)) return true;
+    }
+    return false;
+}
+
 fn spectrumReady(version: []const u8) bool {
     if (std.mem.startsWith(u8, version, "N-")) return true;
     var it = std.mem.tokenizeAny(u8, std.mem.trimStart(u8, version, "n"), ".-~+ ");
@@ -47,19 +60,38 @@ test "the spectrum graph needs ffmpeg 4.4 or a git build" {
     for ([_][]const u8{ "4.3.6-0+deb11u1", "n4.2", "3.4.11", "", "git-2020" }) |v| try std.testing.expect(!spectrumReady(v));
 }
 
+test "levels come from one metadata map: keys by name, junk reads as missing" {
+    var values = [_]mpv.Node{
+        .{ .u = .{ .string = "-20.5" }, .format = mpv.FORMAT_STRING },
+        .{ .u = .{ .string = "-inf" }, .format = mpv.FORMAT_STRING },
+        .{ .u = .{ .double = 1 }, .format = mpv.FORMAT_DOUBLE },
+    };
+    var keys = [_][*:0]const u8{ "lavfi.astats.1.RMS_level", "lavfi.astats.2.RMS_level", "lavfi.astats.3.RMS_level" };
+    const meta: mpv.NodeList = .{ .num = keys.len, .values = &values, .keys = &keys };
+    try std.testing.expectEqual(@as(?f64, -20.5), Player.stat(&meta, "1.RMS_level"));
+    try std.testing.expectEqual(@as(?f64, null), Player.stat(&meta, "2.RMS_level"));
+    try std.testing.expectEqual(@as(?f64, null), Player.stat(&meta, "3.RMS_level"));
+    try std.testing.expectEqual(@as(?f64, null), Player.stat(&meta, "4.RMS_level"));
+    const empty: mpv.NodeList = .{ .num = 0, .values = null, .keys = null };
+    try std.testing.expectEqual(@as(?f64, null), Player.stat(&empty, "1.RMS_level"));
+}
+
 pub const Player = struct {
     m: *const mpv.Api,
     handle: *mpv.Handle,
     has_track: bool = false,
     last_error: []const u8 = "",
+    levels_on: bool = true,
 
-    pub const Options = struct { gapless: bool = true, replaygain: [:0]const u8 = "no" };
+    pub const Options = struct { gapless: bool = true, replaygain: [:0]const u8 = "no", spectrum: bool = true };
 
     pub fn init(opts: Options) Error!Player {
         const m = try mpv.load();
         const h = m.create() orelse return error.MpvCreate;
         _ = m.set_option_string(h, "video", "no");
         _ = m.set_option_string(h, "ytdl", "no");
+        for ([_][*:0]const u8{ "osc", "load-stats-overlay", "load-osd-console", "load-console", "load-commands", "load-select", "load-positioning", "load-context-menu" }) |opt| _ = m.set_option_string(h, opt, "no");
+        if (!soundServer()) _ = m.set_option_string(h, "ao", "alsa,");
         _ = m.set_option_string(h, "terminal", "no");
         _ = m.set_option_string(h, "idle", "yes");
         _ = m.set_option_string(h, "msg-level", "all=no");
@@ -81,8 +113,8 @@ pub const Player = struct {
         var ver: ?[*:0]u8 = null;
         const known = m.get_property(h, "ffmpeg-version", mpv.FORMAT_STRING, @ptrCast(&ver)) >= 0 and ver != null;
         defer if (known) m.free(ver.?);
-        _ = m.set_property_string(h, "af", if (known and spectrumReady(std.mem.span(ver.?))) VIS_AF else BASIC_AF);
-        return .{ .m = m, .handle = h };
+        if (opts.spectrum) _ = m.set_property_string(h, "af", if (known and spectrumReady(std.mem.span(ver.?))) VIS_AF else BASIC_AF);
+        return .{ .m = m, .handle = h, .levels_on = opts.spectrum };
     }
 
     pub fn deinit(self: *Player) void {
@@ -191,9 +223,15 @@ pub const Player = struct {
     pub const Levels = struct { level: f32 = 0, left: f32 = 0, right: f32 = 0, bright: f32 = 0, bands: [BANDS]f32 = @splat(0) };
 
     pub fn levels(self: *Player) Levels {
-        const left = self.stat("1.RMS_level") orelse return .{};
-        const right = self.stat("2.RMS_level") orelse left;
-        const zcr = self.stat("1.Zero_crossings_rate") orelse 0;
+        if (!self.levels_on) return .{};
+        var node: mpv.Node = undefined;
+        if (self.m.get_property(self.handle, "af-metadata/vis", mpv.FORMAT_NODE, &node) < 0) return .{};
+        defer self.m.free_node_contents(&node);
+        if (node.format != mpv.FORMAT_NODE_MAP) return .{};
+        const meta = node.u.list;
+        const left = stat(meta, "1.RMS_level") orelse return .{};
+        const right = stat(meta, "2.RMS_level") orelse left;
+        const zcr = stat(meta, "1.Zero_crossings_rate") orelse 0;
         const power = (std.math.pow(f64, 10, left / 10) + std.math.pow(f64, 10, right / 10)) / 2;
         var out: Levels = .{
             .level = dbNorm(10 * @log10(@max(power, 1e-12)), 50, 40),
@@ -202,7 +240,7 @@ pub const Player = struct {
             .bright = @floatCast(std.math.clamp(@sqrt(@max(zcr, 0) / 0.15), 0, 1)),
         };
         inline for (0..BANDS) |i| {
-            const db = self.stat(std.fmt.comptimePrint("{d}.RMS_level", .{i + 3})) orelse -120;
+            const db = stat(meta, std.fmt.comptimePrint("{d}.RMS_level", .{i + 3})) orelse -120;
             out.bands[i] = dbNorm(db + @as(f64, @floatFromInt(i)) * 0.8, 44, 34);
         }
         return out;
@@ -212,14 +250,17 @@ pub const Player = struct {
         return @floatCast(std.math.clamp((db + floor) / range, 0, 1));
     }
 
-    fn stat(self: *Player, comptime key: []const u8) ?f64 {
-        var s: ?[*:0]u8 = null;
-        const rc = self.m.get_property(self.handle, "af-metadata/vis/lavfi.astats." ++ key, mpv.FORMAT_STRING, @ptrCast(&s));
-        if (rc < 0) return null;
-        const str = s orelse return null;
-        defer self.m.free(str);
-        const v = std.fmt.parseFloat(f64, std.mem.span(str)) catch return null;
-        return if (std.math.isFinite(v)) v else null;
+    fn stat(meta: *const mpv.NodeList, comptime key: []const u8) ?f64 {
+        const n: usize = @intCast(@max(meta.num, 0));
+        const keys = meta.keys orelse return null;
+        const values = meta.values orelse return null;
+        for (keys[0..n], values[0..n]) |k, v| {
+            if (!std.mem.eql(u8, std.mem.span(k), "lavfi.astats." ++ key)) continue;
+            if (v.format != mpv.FORMAT_STRING) return null;
+            const f = std.fmt.parseFloat(f64, std.mem.span(v.u.string)) catch return null;
+            return if (std.math.isFinite(f)) f else null;
+        }
+        return null;
     }
 
     pub fn duration(self: *Player) ?f64 {

@@ -15,7 +15,7 @@ pub fn load(arena: std.mem.Allocator, file_path: []const u8) ![][]const u8 {
     while (it.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (trimmed.len == 0) continue;
-        try all.append(arena, trimmed);
+        try all.append(arena, try txt.sanitize(arena, trimmed));
     }
 
     var seen: std.StringHashMap(void) = .init(arena);
@@ -128,6 +128,20 @@ test "load returns empty for a missing file" {
     defer arena.deinit();
     const got = try load(arena.allocator(), "/tmp/hum_does_not_exist_zzz");
     try testing.expectEqual(@as(usize, 0), got.len);
+}
+
+test "load turns control bytes in a hand-edited file into spaces" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p = try fsutil.makeTemp(a, "hum_hesc_", "");
+    defer _ = c.unlink(p.ptr);
+    try fsutil.writeFile(a, p, "ok\nbad\x1b]52;c;aGk=\x07query\n");
+
+    const got = try load(a, p);
+    try testing.expectEqualStrings("bad ]52;c;aGk= query", got[0]);
+    try testing.expectEqualStrings("ok", got[1]);
 }
 
 test "append keeps one line per query and moves a repeat to the end" {
