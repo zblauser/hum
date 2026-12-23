@@ -55,8 +55,6 @@ const MAX_MODE_HITS = 12;
 var shuffle_salt: u64 = 0;
 const SPLASH_MS: i32 = 1600;
 
-const TYPING_STATUS = "type to search · ↑/↓ pick · ⏎ go · ^L library · ^Q queue · ^C quit";
-
 const Phase = enum { typing, results, picker, queue };
 const Repeat = enum { off, track, queue };
 
@@ -130,11 +128,12 @@ const State = struct {
     pl_path: []const u8 = "",
     view_pl: ?usize = null,
     picker_sel: usize = 0,
+    picker_scroll: usize = 0,
     picker_name: std.ArrayList(u8) = .empty,
     picker_track: ?api.Track = null,
     picker_from: Phase = .typing,
 
-    status: []const u8 = TYPING_STATUS,
+    status: []const u8 = "",
     status_buf: [192]u8 = undefined,
     pl_del_pending: bool = false,
     hist: []const []const u8 = &.{},
@@ -174,6 +173,7 @@ const State = struct {
     np_top: usize = 0,
     np_bar_cols: usize = 0,
     np_label_cols: usize = 0,
+    np_compact: bool = false,
     np_vol_x: usize = 0,
     np_arc_row: ?usize = null,
     np_next_row: ?usize = null,
@@ -722,14 +722,12 @@ fn handleTyping(
                 openPlaylist(state, pls[state.sel_row.?]);
                 return true;
             }
-            for (state.suggestions) |s| {
-                if (s.len > state.query.items.len and std.ascii.startsWithIgnoreCase(s, state.query.items)) {
-                    state.query.clearRetainingCapacity();
-                    try state.query.appendSlice(gpa, s);
-                    state.sel_row = null;
-                    try refreshSuggestionsLocal(state);
-                    break;
-                }
+            const s = completion(state);
+            if (s.len > 0) {
+                state.query.clearRetainingCapacity();
+                try state.query.appendSlice(gpa, s);
+                state.sel_row = null;
+                try refreshSuggestionsLocal(state);
             }
         },
         .enter => if (on_playlist)
@@ -830,7 +828,7 @@ fn backToTyping(state: *State) void {
     refreshSuggestionsLocal(state) catch {
         state.suggestions = &.{};
     };
-    state.status = TYPING_STATUS;
+    state.status = "";
 }
 
 fn reloadHistory(state: *State) void {
@@ -942,7 +940,7 @@ fn openPlaylist(state: *State, idx: usize) void {
     state.sel_track = 0;
     state.scroll_track = 0;
     state.phase = .results;
-    setStatus(state, "{s} · ⏎/l play · P add · d remove · h back", .{e.name});
+    state.status = "";
 }
 
 fn addToPlaylist(gpa: std.mem.Allocator, state: *State, name: []const u8) void {
@@ -1021,9 +1019,10 @@ fn openPicker(state: *State, track: ?api.Track) void {
     state.picker_track = t;
     state.picker_from = state.phase;
     state.picker_sel = 0;
+    state.picker_scroll = 0;
     state.picker_name.clearRetainingCapacity();
     state.phase = .picker;
-    state.status = "↑↓ pick · type to name a new one · ⏎ add · esc cancel";
+    state.status = std.fmt.bufPrint(&state.status_buf, "saving: {s} — {s}", .{ t.title, t.artist }) catch "saving…";
 }
 
 fn handlePicker(gpa: std.mem.Allocator, state: *State, key: Key) !bool {
@@ -1182,7 +1181,7 @@ fn runSearch(gpa: std.mem.Allocator, io: std.Io, state: *State) !void {
     state.sel_track = 0;
     state.scroll_track = 0;
     state.phase = .results;
-    state.status = "↑↓/jk pick · g/G top/end · ⏎/l play or open · h back";
+    state.status = "";
 }
 
 fn resetSearch(state: *State) std.mem.Allocator {
@@ -1229,7 +1228,7 @@ fn popNav(state: *State) bool {
     state.scroll_track = f.scroll;
     state.yt_crumb = f.crumb;
     state.more = f.more;
-    state.status = "⏎/l play or open · h back";
+    state.status = "";
     return true;
 }
 
@@ -1258,7 +1257,7 @@ fn openBrowse(gpa: std.mem.Allocator, io: std.Io, state: *State, t: api.Track) !
     state.tracks = rows;
     state.sel_track = 0;
     state.scroll_track = 0;
-    state.status = "⏎/l play or open · h back";
+    state.status = "";
 }
 
 fn loadMore(gpa: std.mem.Allocator, io: std.Io, state: *State) !void {
@@ -1351,7 +1350,7 @@ fn runLibrarySearch(state: *State, query: []const u8) !void {
     state.scroll_track = 0;
     state.in_library = false;
     state.phase = .results;
-    setStatus(state, "{d} local {s} · ⏎ open · h back", .{ rows.len, state.filter.label() });
+    setStatus(state, "{d} local {s}", .{ rows.len, if (rows.len == 1) "match" else "matches" });
 }
 
 fn mediaKey(arena: std.mem.Allocator, state: *State, ch: u8) bool {
@@ -1528,6 +1527,7 @@ fn handleVis(arena: std.mem.Allocator, state: *State, key: Key) bool {
 
 fn setScope(arena: std.mem.Allocator, state: *State, scope: Scope) void {
     state.scope = scope;
+    if (scope == .library and state.filter == .videos) setFilter(arena, state, .all);
     if (scope == .library and state.music_dir.len == 0) {
         state.status = "search: library — but no music_dir set (hum library dir ~/Music)";
     } else {
@@ -1570,7 +1570,7 @@ fn handleMouse(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, sta
 
     if (base == 64 or base == 65) {
         const up = base == 64;
-        if (state.np_bar_cols > 0 and row >= state.np_top and row < state.hint_row) {
+        if (state.np_label_cols > 0 and row >= state.np_top and row < state.hint_row and (!state.np_compact or row == state.np_top)) {
             _ = mediaKey(arena, state, if (up) '=' else '-');
         } else if (vis_on and state.panel_rect.contains(col, row)) {
             const first = panelFirst(state);
@@ -1590,12 +1590,15 @@ fn handleMouse(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, sta
         injected = hintKeyAt(state.hint, col);
         return true;
     }
-    if (base == 0 and state.np_bar_cols > 0) {
+    if (base == 0 and state.np_label_cols > 0) {
         if (row == state.np_top and col >= 2 and col < 2 + state.np_label_cols) {
             injected = .{ .ctrl = 0x10 };
             return true;
         }
-        if (row == state.np_top + 1 or (state.np_arc_row != null and row == state.np_arc_row.?)) {
+        if ((state.np_compact and row == state.np_top and col >= 4) or
+            (!state.np_compact and row == state.np_top + 1) or
+            (state.np_arc_row != null and row == state.np_arc_row.?))
+        {
             injected = .{ .ctrl = 0x16 };
             return true;
         }
@@ -1603,7 +1606,7 @@ fn handleMouse(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, sta
             injected = .{ .ctrl = 0x0e };
             return true;
         }
-        if (row == state.np_top + 2 and col >= state.np_vol_x and col < state.np_vol_x + 10) {
+        if (state.np_vol_x > 0 and row == state.np_top + 2 and col >= state.np_vol_x and col < state.np_vol_x + 10) {
             if (state.pl) |p| {
                 if (p.isMuted()) _ = p.toggleMute();
                 p.setVolume(@floatFromInt((col - state.np_vol_x + 1) * 10));
@@ -1658,9 +1661,7 @@ fn handleMouse(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, sta
             if (idx < state.queue.len) state.drag_from = idx;
         },
         .picker => {
-            const head: usize = if (state.picker_track != null) 2 else 0;
-            if (r < head) return true;
-            const idx = r - head;
+            const idx = state.picker_scroll + r;
             if (idx > state.playlists.len) return true;
             if (state.picker_sel == idx) return dispatchPhase(gpa, arena, io, state, .enter);
             state.picker_sel = idx;
@@ -1924,7 +1925,7 @@ fn showArtists(state: *State) !void {
         };
     }
     enterLibraryRows(state, rows);
-    state.status = "library · ⏎ open · h back · ^L rescan";
+    state.status = "";
 }
 
 fn showAlbums(state: *State) !void {
@@ -1943,7 +1944,7 @@ fn showAlbums(state: *State) !void {
         };
     }
     enterLibraryRows(state, rows);
-    state.status = "⏎ open album · h back";
+    state.status = "";
 }
 
 fn showTracks(state: *State) !void {
@@ -1956,7 +1957,7 @@ fn showTracks(state: *State) !void {
     for (found, 0..) |e, i| rows[i] = library.toTrack(e);
 
     enterLibraryRows(state, rows);
-    state.status = "⏎ play · P save · h back";
+    state.status = "";
 }
 
 fn libraryBack(state: *State) !void {
@@ -2014,7 +2015,7 @@ fn openFeeds(gpa: std.mem.Allocator, io: std.Io, state: *State) !void {
     state.tracks = rows;
     state.sel_track = 0;
     state.scroll_track = 0;
-    state.status = "podcasts · ⏎ open · h back";
+    state.status = "";
 }
 
 fn openFeedEpisodes(gpa: std.mem.Allocator, io: std.Io, state: *State, url: []const u8, title: []const u8) !void {
@@ -2046,7 +2047,7 @@ fn openFeedEpisodes(gpa: std.mem.Allocator, io: std.Io, state: *State, url: []co
     state.tracks = rows;
     state.sel_track = 0;
     state.scroll_track = 0;
-    setStatus(state, "{d} episodes · ⏎ play · h back", .{rows.len});
+    setStatus(state, "{d} episode{s}", .{ rows.len, if (rows.len == 1) "" else "s" });
 }
 
 fn hostOf(url: []const u8) []const u8 {
@@ -2073,7 +2074,7 @@ fn openQueue(state: *State) void {
     state.queue_from = state.phase;
     state.phase = .queue;
     state.queue_sel = state.queue_idx;
-    state.status = "queue · K/J move · d remove · ⏎ play · h back";
+    state.status = "";
 }
 
 fn queueAdd(state: *State, play_next: bool) !void {
@@ -2564,6 +2565,11 @@ fn tailCols(s: []const u8, max_cols: usize) []const u8 {
 fn draw(gpa: std.mem.Allocator, state: *State) !void {
     const sz = term.size();
     state.np_bar_cols = 0;
+    state.np_label_cols = 0;
+    state.np_compact = false;
+    state.np_vol_x = 0;
+    state.mode_row = null;
+    state.body_rows = 0;
     state.np_arc_row = null;
     state.np_next_row = null;
     state.hint = "";
@@ -2578,37 +2584,45 @@ fn draw(gpa: std.mem.Allocator, state: *State) !void {
     var w: std.Io.Writer = .fixed(state.draw_buf.allocatedSlice());
     const width = sz.cols;
     const height = sz.rows;
-    const inner: usize = if (width > 4) width - 2 else 1;
-
-    const show_mode = state.phase == .typing or state.phase == .results;
-    const chrome_main: usize = if (show_mode) 7 else 6;
-    const min_body: usize = 3;
-
-    const want_footer: usize = if (state.now_track != null) 6 else 0;
-    var footer_rows = want_footer;
-    if (want_footer > 0 and height < chrome_main + min_body + want_footer) {
-        footer_rows = if (height >= chrome_main + min_body + 4) 4 else 0;
-    }
-    const body_rows: usize = if (height > chrome_main + footer_rows + min_body)
-        height - chrome_main - footer_rows
-    else
-        height -| (chrome_main + footer_rows);
-
     const th = state.theme;
     try w.writeAll("\x1b[?2026h\x1b[H");
+    if (width < 24 or height < 6) {
+        try w.print("\x1b[2J{s}{s}{s}\x1b[?2026l", .{ th.dim, truncateCols("too small", width), th.reset });
+        return term.writeAll(w.buffered());
+    }
 
-    try boxTop(&w, th, inner, " ♫ hum ");
+    const inner = width - 2;
+    const show_search = state.phase == .typing;
+    const show_mode = (show_search or state.phase == .results) and height >= 8;
+    const show_section = height > 6 or state.now_track == null or (!show_search and state.phase != .picker);
+    var label_buf: [256]u8 = undefined;
+    const label = if (state.status.len > 0 and state.phase != .picker)
+        std.fmt.bufPrint(&label_buf, " ♫ hum · {s} ", .{state.status}) catch " ♫ hum "
+    else
+        " ♫ hum ";
+    try boxTop(&w, th, inner, label);
 
-    try drawRow(&w, th, inner, state.status, .{ .dim = true });
-    try drawSearchRow(&w, th, inner, state);
-    if (show_mode) try drawModeLine(&w, th, inner, state);
+    var body_top: usize = 1;
+    if (state.phase == .picker) {
+        try drawRow(&w, th, inner, state.status, .{ .dim = true });
+        body_top += 1;
+    }
+    if (show_search) {
+        try drawSearchRow(&w, th, inner, state);
+        body_top += 1;
+    }
+    if (show_mode) {
+        state.mode_row = body_top;
+        try drawModeLine(&w, th, inner, state);
+        body_top += 1;
+    }
 
     var pl_buf: [MAX_PL_ROWS]usize = undefined;
     var crumb_buf: [192]u8 = undefined;
     const pls = matchedPlaylists(state, &pl_buf);
     const section = switch (state.phase) {
-        .typing => if (state.scope == .library)
-            (if (pls.len > 0) "playlists · library · history" else "library · history")
+        .typing => if (state.query.items.len == 0)
+            (if (pls.len == 0) "history" else if (state.suggestions.len == 0) "playlists" else "playlists · history")
         else if (pls.len > 0 and state.local_hits.len > 0)
             "playlists · library · suggestions"
         else if (state.local_hits.len > 0)
@@ -2630,6 +2644,8 @@ fn draw(gpa: std.mem.Allocator, state: *State) !void {
             libraryCrumb(state, &crumb_buf)
         else if (state.yt_crumb.len > 0)
             state.yt_crumb
+        else if (state.query.items.len > 0)
+            std.fmt.bufPrint(&crumb_buf, "results · {s}", .{state.query.items}) catch state.query.items
         else
             "results",
         .picker => "add to playlist",
@@ -2646,17 +2662,23 @@ fn draw(gpa: std.mem.Allocator, state: *State) !void {
         std.fmt.bufPrint(&sec_buf, "{s} ⟨^T {s}⟩", .{ section, state.filter.label() }) catch section
     else
         section;
-    const sec_shown = tailCols(sec_label, inner -| 4);
+    if (show_section) {
+        const sec_shown = if (show_search and visibleCols(sec_label) > inner - 4)
+            "matches"
+        else
+            tailCols(sec_label, inner - 4);
+        try w.print("{s}├─ {s}{s}{s} ", .{ th.accent, th.bold, sec_shown, th.reset });
+        try w.writeAll(th.accent);
+        try w.splatBytesAll("─", inner - 3 - visibleCols(sec_shown));
+        try w.print("┤{s}\r\n", .{th.reset});
+        body_top += 1;
+    }
 
-    try w.print("{s}├─ {s}{s}{s} ", .{ th.accent, th.bold, sec_shown, th.reset });
-    try w.writeAll(th.accent);
-    try w.splatBytesAll("─", (inner + 1) -| (3 + visibleCols(sec_shown) + 1));
-    try w.print("┤{s}\r\n", .{th.reset});
-
-    state.body_top = if (show_mode) 5 else 4;
-    state.mode_row = if (show_mode) 3 else null;
+    const available = height - body_top - 2;
+    const footer_rows = if (state.now_track != null) footerRows(available) else 0;
+    const body_rows = available - footer_rows;
+    state.body_top = body_top;
     state.body_rows = body_rows;
-    state.np_top = state.body_top + body_rows + 1;
     if (state.scanning) {
         try drawScanning(&w, th, inner, body_rows, state);
     } else switch (state.phase) {
@@ -2666,34 +2688,58 @@ fn draw(gpa: std.mem.Allocator, state: *State) !void {
         .queue => try drawQueue(&w, th, inner, body_rows, state),
     }
 
-    try boxBottom(&w, th, inner);
-
-    if (state.now_track != null and footer_rows > 0) {
+    const compact = footer_rows == 1;
+    if (!compact) try boxBottom(&w, th, inner);
+    if (footer_rows > 0) {
+        state.np_top = body_top + body_rows + @as(usize, @intFromBool(!compact));
         try drawNowPlaying(gpa, &w, th, inner, state, footer_rows, true);
     }
+    if (compact) try boxBottom(&w, th, inner);
 
-    const tight = width < 76;
-    const hint = if (tight) switch (state.phase) {
-        .typing => "⏎ search · ^E scope · ^L library · ^Q queue · ^C quit",
-        .results => "⏎ play · a queue · h back · [/] seek · ␣ pause",
-        .picker => "⏎ add · esc cancel",
-        .queue => "KJ move · d remove · ⏎ play · h back",
-    } else switch (state.phase) {
-        .typing => if (pls.len > 0)
-            "↑↓ · ⏎ open/search · ^E scope · ^L library · ^F podcasts · ^Q queue · ^T filter · ^Y theme · ^C quit"
-        else
-            "tab accept · ⏎ search · ^E scope · ^L library · ^F podcasts · ^Q queue · ^T filter · ^Y theme · ^C quit",
-        .results => if (state.view_pl != null)
-            "jk/↑↓ · ⏎/l play · P add · d/^X remove · h back · [/] seek · -/= vol · m mute · ^R repeat · ␣/^P pause"
-        else
-            "jk/↑↓ · ⏎/l play · a/A queue · R radio · ^Q queue view · P save · h back · [/] seek · -/= vol · ^V visualizer · ␣ pause",
-        .picker => "↑↓ pick · type to name a new playlist · ⏎ add · esc cancel",
-        .queue => "jk/↑↓ · KJ move · d remove · s shuffle · ⏎ play · h back · ␣ pause · -/= vol · ^V visualizer",
-    };
-    try drawHint(&w, th, state, hint, width, sz.rows);
+    try drawHint(&w, th, state, mainHint(state, pls.len), width, height);
     try w.writeAll("\x1b[J\x1b[?2026l");
 
     try term.writeAll(w.buffered());
+}
+
+fn footerRows(available: usize) usize {
+    if (available >= 9) return 6;
+    if (available >= 7) return 4;
+    return if (available >= 2) 1 else 0;
+}
+
+fn mainHint(state: *const State, playlists: usize) []const u8 {
+    const home = "^L library · ^F podcasts · ^Q queue · ^C quit · ^Y theme";
+    const browse = " · ↑↓ pick · " ++ home;
+    const nav = " · ↑↓ pick · g/G top/end";
+    const media = " · ␣ pause · ^V visualizer · [/] seek · -/= vol · m mute · ^R repeat";
+    const queue = "⏎ play · h back · K/J move · d remove · s shuffle";
+    return switch (state.phase) {
+        .typing => blk: {
+            if (state.sel_row) |row| {
+                if (row < playlists) break :blk "⏎ open · ^X delete" ++ browse;
+                if (row < playlists + state.local_hits.len) break :blk "⏎ play" ++ browse;
+                break :blk "⏎ search" ++ browse;
+            }
+            if (state.query.items.len > 0 and completion(state).len > 0) break :blk "tab accept · ⏎ search" ++ browse;
+            if (state.query.items.len == 0) break :blk if (playlists + state.suggestions.len > 0) "↑↓ pick · " ++ home else home;
+            break :blk "⏎ search" ++ browse;
+        },
+        .results => blk: {
+            if (state.sel_track >= state.tracks.len) break :blk "h back · ^L library · ^Q queue";
+            const track = state.tracks[state.sel_track];
+            if (isMoreRow(track)) break :blk "⏎ load more · h back" ++ nav;
+            if (!track.isPlayable()) break :blk if (state.in_library) "⏎ open · h back · ^L rescan" ++ nav else "⏎ open · h back" ++ nav;
+            const playing = state.now_track != null;
+            const list = "⏎ play · h back · P save · d remove · a/A queue";
+            const song = "⏎ play · h back · a/A queue · P save · ^Q queue view";
+            if (state.view_pl != null) break :blk if (playing) list ++ media else list ++ nav;
+            if (track.source == .youtube) break :blk if (playing) song ++ media ++ " · R radio" else song ++ " · R radio" ++ nav;
+            break :blk if (playing) song ++ media else song ++ nav;
+        },
+        .picker => "⏎ add · esc cancel · ↑↓ pick · type to name a new playlist",
+        .queue => if (state.now_track == null) queue ++ nav else queue ++ media,
+    };
 }
 
 fn drawVisView(gpa: std.mem.Allocator, state: *State, width: usize, height: usize) !void {
@@ -2767,7 +2813,7 @@ fn drawVisView(gpa: std.mem.Allocator, state: *State, width: usize, height: usiz
 }
 
 fn drawHint(w: *std.Io.Writer, th: theme_mod.Theme, state: *State, hint: []const u8, width: usize, height: usize) !void {
-    state.hint = fitHint(hint, width -| 1);
+    state.hint = fitHint(hint, width -| 2);
     state.hint_row = height -| 1;
     try w.print("{s} {s}{s}\x1b[K", .{ th.dim, state.hint, th.reset });
 }
@@ -2791,6 +2837,7 @@ fn hintKeyAt(hint: []const u8, col: usize) ?Key {
         defer at += seg_cols + 3;
         if (col < at or col >= at + seg_cols) continue;
         const tok = seg[0 .. std.mem.indexOfScalar(u8, seg, ' ') orelse seg.len];
+        if (std.mem.eql(u8, tok, "type")) return null;
         var first: ?Key = null;
         var x = at;
         var i: usize = 0;
@@ -2917,25 +2964,22 @@ fn drawScanning(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, rows: usiz
     var buf: [256]u8 = undefined;
     const head = std.fmt.bufPrint(&buf, "  {s}  scanning your library…", .{bars}) catch "  scanning…";
 
-    const top = rows / 3;
-    try blankRows(w, th, inner, top -| 0);
+    const top = @min(rows / 3, rows -| 3);
+    try blankRows(w, th, inner, top);
 
     try drawRow(w, th, inner, head, .{});
 
     var line2_buf: [256]u8 = undefined;
     const line2 = std.fmt.bufPrint(&line2_buf, "      {d} files read · reading tags, nothing is being moved", .{state.scan_count}) catch "";
-    try drawRow(w, th, inner, line2, .{ .dim = true });
-    try drawRow(w, th, inner, "      press any key to stop", .{ .dim = true });
+    if (rows >= 3) try drawRow(w, th, inner, line2, .{ .dim = true });
+    if (rows >= 2) try drawRow(w, th, inner, "      press any key to stop", .{ .dim = true });
 
     try blankRows(w, th, inner, rows -| (top + 3));
 }
 
-fn modeGroupCols(key: []const u8, labels: []const []const u8, active: usize, only_active: bool) usize {
+fn modeGroupCols(key: []const u8, labels: []const []const u8) usize {
     var cols = visibleCols(key) + 3;
-    for (labels, 0..) |label, i| {
-        if (only_active and i != active) continue;
-        cols += visibleCols(label) + 2 + @as(usize, if (i == active) 2 else 0);
-    }
+    for (labels) |label| cols += visibleCols(label) + 2;
     return cols;
 }
 
@@ -2950,26 +2994,30 @@ fn drawModeGroup(
     only_active: bool,
     is_scope: bool,
 ) !usize {
-    try w.print("{s}{s}{s}   ", .{ th.dim, key, th.reset });
-    var at = x + visibleCols(key) + 3;
+    try w.print("{s}{s}{s} ", .{ th.dim, key, th.reset });
+    var at = x + visibleCols(key) + 1;
     for (labels, 0..) |label, i| {
         if (only_active and i != active) continue;
-        const width = visibleCols(label) + @as(usize, if (i == active) 2 else 0);
-        if (i == active) {
+        const width = visibleCols(label) + @as(usize, if (!only_active and i == active) 2 else 0);
+        if (only_active) {
+            try w.print("{s}{s}{s}", .{ th.accent_strong, label, th.reset });
+        } else if (i == active) {
             try w.print("{s} {s} {s}", .{ th.highlight, label, th.reset });
         } else {
             try w.print("{s}{s}{s}", .{ th.dim, label, th.reset });
         }
-        try w.writeAll("  ");
+        if (!only_active) try w.writeAll("  ");
         if (state.mode_hit_len < MAX_MODE_HITS) {
+            const choice = if (only_active) labels[(i + 1) % labels.len] else label;
             const target: @FieldType(ModeHit, "target") = if (is_scope)
-                .{ .scope = Scope.byName(label) }
+                .{ .scope = Scope.byName(choice) }
             else
-                .{ .filter = std.meta.stringToEnum(api.Filter, label) orelse .all };
+                .{ .filter = std.meta.stringToEnum(api.Filter, choice) orelse .all };
             state.mode_hits[state.mode_hit_len] = .{ .x = at, .w = width, .target = target };
             state.mode_hit_len += 1;
         }
-        at += width + 2;
+        at += width;
+        if (!only_active) at += 2;
     }
     return at;
 }
@@ -2990,24 +3038,16 @@ fn drawModeLine(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, state: *St
         if (std.mem.eql(u8, label, state.filter.label())) filter_idx = i;
     }
 
-    const lead: usize = 2;
-    const gap: usize = 3;
-    const full = lead + modeGroupCols("^E", &scopes, scope_idx, false) + gap +
-        modeGroupCols("^T", filters, filter_idx, false);
+    const full = 5 + modeGroupCols("^E", &scopes) + modeGroupCols("^T", filters);
     const only_active = full > inner;
-    const used = if (only_active)
-        lead + modeGroupCols("^E", &scopes, scope_idx, true) + gap +
-            modeGroupCols("^T", filters, filter_idx, true)
-    else
-        full;
-
-    try w.print("{s}│{s}  ", .{ th.accent, th.reset });
+    const lead = if (inner < 24) "" else "  ";
+    const gap = if (only_active) "  " else "   ";
+    try w.print("{s}│{s}{s}", .{ th.accent, th.reset, lead });
     state.mode_hit_len = 0;
-    const after = try drawModeGroup(w, th, state, 1 + lead, "^E", &scopes, scope_idx, only_active, true);
-    try w.writeAll("   ");
-    _ = try drawModeGroup(w, th, state, after + gap, "^T", filters, filter_idx, only_active, false);
-
-    try w.splatByteAll(' ', inner -| used);
+    const after = try drawModeGroup(w, th, state, 1 + lead.len, "^E", &scopes, scope_idx, only_active, true);
+    try w.writeAll(gap);
+    const end = try drawModeGroup(w, th, state, after + gap.len, "^T", filters, filter_idx, only_active, false);
+    try w.splatByteAll(' ', inner + 1 -| end);
     try w.print("{s}│{s}\r\n", .{ th.accent, th.reset });
 }
 
@@ -3041,35 +3081,48 @@ fn drawRow(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, text: []const u
     try w.print("{s}│{s}\r\n", .{ th.accent, th.reset });
 }
 
-fn drawSearchRow(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, state: *State) !void {
-    try w.print("{s}│{s} {s}search ›{s} ", .{ th.accent, th.reset, th.accent_strong, th.reset });
-    const prompt_cols: usize = 1 + visibleCols("search ›") + 1;
-    const room = inner -| prompt_cols;
+fn completion(state: *const State) []const u8 {
     const q = state.query.items;
-
-    var ghost: []const u8 = "";
-    if (state.phase == .typing and q.len > 0 and state.sel_row == null) {
-        for (state.suggestions) |s| {
-            if (s.len > q.len and std.ascii.startsWithIgnoreCase(s, q)) {
-                ghost = s[q.len..];
-                break;
-            }
-        }
+    for (state.suggestions) |s| {
+        if (s.len > q.len and std.ascii.startsWithIgnoreCase(s, q)) return s;
     }
+    return "";
+}
 
-    const q_show = tailCols(q, room -| @as(usize, if (state.phase == .typing) 1 else 0));
+fn drawSearchRow(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, state: *State) !void {
+    try w.print("{s}│{s} {s}›{s} ", .{ th.accent, th.reset, th.accent_strong, th.reset });
+    const room = inner -| 3;
+    const q = state.query.items;
+    const focused = state.sel_row == null;
+    const match = if (focused and q.len > 0) completion(state) else "";
+    var ghost: []const u8 = if (q.len == 0)
+        (if (state.scope == .library) "search your library" else "search songs, artists, albums…")
+    else if (match.len > 0)
+        match[q.len..]
+    else
+        "";
+
+    const q_show = tailCols(q, room -| @as(usize, @intFromBool(focused)));
     try w.writeAll(q_show);
     var used = visibleCols(q_show);
 
-    if (used < room and state.phase == .typing) {
-        try w.print("{s} {s}", .{ th.highlight, th.reset });
-        used += 1;
+    if (focused and used < room) {
+        var cursor: []const u8 = " ";
+        if (match.len > 0) {
+            const first = stepCols(ghost, 0);
+            if (first.cols > 0 and first.cols <= room - used) {
+                cursor = ghost[0..first.len];
+                ghost = ghost[first.len..];
+            }
+        }
+        try w.print("{s}{s}{s}", .{ th.highlight, cursor, th.reset });
+        used += visibleCols(cursor);
     }
 
     const ghost_room = room -| used;
     const g_show = truncateCols(ghost, ghost_room);
     if (g_show.len > 0) {
-        try w.print("{s}{s}{s}", .{ th.ghost, g_show, th.reset });
+        try w.print("{s}{s}{s}", .{ if (q.len == 0) th.dim else th.ghost, g_show, th.reset });
         used += visibleCols(g_show);
     }
 
@@ -3101,7 +3154,8 @@ fn clampScroll(scroll: *usize, sel: usize, n: usize, rows: usize) void {
 fn drawTyping(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, rows: usize, state: *State, pls: []const usize) !void {
     const total = pls.len + state.local_hits.len + state.suggestions.len;
     if (total == 0) {
-        try drawRow(w, th, inner, "  (no suggestions yet — keep typing)", .{ .dim = true });
+        const msg = if (state.query.items.len > 0) "  no suggestions" else "  your recent searches will appear here";
+        try drawRow(w, th, inner, msg, .{ .dim = true });
         try blankRows(w, th, inner, rows -| 1);
         return;
     }
@@ -3145,28 +3199,23 @@ fn drawListRow(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, label: []co
 }
 
 fn drawPicker(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, rows: usize, state: *State) !void {
-    var drawn: usize = 0;
-    if (state.picker_track) |t| {
-        var buf: [256]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "  saving: {s} — {s}", .{ t.title, t.artist }) catch "  saving…";
-        try drawRow(w, th, inner, line, .{ .dim = true });
-        try drawRow(w, th, inner, "", .{});
-        drawn += 2;
-    }
-    for (state.playlists, 0..) |e, i| {
-        if (drawn >= rows) break;
+    const total = state.playlists.len + 1;
+    clampScroll(&state.picker_scroll, state.picker_sel, total, rows);
+    const start = state.picker_scroll;
+    const end = @min(start + rows, total);
+    for (start..end) |i| {
+        if (i == state.playlists.len) {
+            var buf: [128]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "＋ new: {s}▌", .{state.picker_name.items}) catch "＋ new playlist";
+            try drawListRow(w, th, inner, line, "", i == state.picker_sel);
+            continue;
+        }
+        const e = state.playlists[i];
         var tag_buf: [24]u8 = undefined;
         const tag = std.fmt.bufPrint(&tag_buf, " [{d}]", .{e.tracks.len}) catch "";
         try drawListRow(w, th, inner, e.name, tag, i == state.picker_sel);
-        drawn += 1;
     }
-    if (drawn < rows) {
-        var buf: [128]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "＋ new: {s}▌", .{state.picker_name.items}) catch "＋ new playlist";
-        try drawListRow(w, th, inner, line, "", state.picker_sel >= state.playlists.len);
-        drawn += 1;
-    }
-    try blankRows(w, th, inner, rows -| drawn);
+    try blankRows(w, th, inner, rows - (end - start));
 }
 
 fn drawResults(w: *std.Io.Writer, th: theme_mod.Theme, inner: usize, rows: usize, state: *State) !void {
@@ -3259,6 +3308,27 @@ fn drawNowPlaying(gpa: std.mem.Allocator, w: *std.Io.Writer, th: theme_mod.Theme
     const connecting = state.connecting;
     const paused = pl.isPaused();
 
+    const pos = pl.timePos() orelse 0;
+    const dur = pl.duration() orelse 0;
+    var pos_buf: [16]u8 = undefined;
+    var dur_buf: [16]u8 = undefined;
+    const elapsed = fmtTime(&pos_buf, pos);
+    const duration = fmtTime(&dur_buf, dur);
+    if (rows == 1) {
+        state.np_compact = true;
+        state.np_label_cols = 1;
+        const mark = if (connecting) "⟳" else if (paused) "‖" else "►";
+        const show_duration = inner >= 16 + elapsed.len + duration.len;
+        const room = inner -| (5 + elapsed.len + if (show_duration) 3 + duration.len else 0);
+        const title = truncateCols(t.title, room);
+        try w.print("{s}│ {s}{s}{s} {s}{s}{s}", .{ th.accent, th.accent_strong, mark, th.reset, th.bold, title, th.reset });
+        try w.splatByteAll(' ', room - visibleCols(title) + 1);
+        try w.print("{s}{s}", .{ th.dim, elapsed });
+        if (show_duration) try w.print(" / {s}", .{duration});
+        try w.print("{s} {s}│{s}\r\n", .{ th.reset, th.accent, th.reset });
+        return;
+    }
+
     const state_txt = if (connecting) "⟳ connecting…" else if (paused) "‖ paused" else "► playing";
     const rep = switch (state.repeat) {
         .off => "",
@@ -3273,7 +3343,7 @@ fn drawNowPlaying(gpa: std.mem.Allocator, w: *std.Io.Writer, th: theme_mod.Theme
     {
         try w.print("{s}│{s} ", .{ th.accent, th.reset });
         const room = inner -| 1;
-        const sep = " — ";
+        const sep = if (t.artist.len > 0) " — " else "";
         const fit = fitTitleArtist(t.title, t.artist, room, visibleCols(sep));
         try w.print("{s}{s}{s}", .{ th.bold, fit.title, th.reset });
         try w.print("{s}{s}{s}{s}", .{ th.dim, sep, fit.artist, th.reset });
@@ -3284,8 +3354,6 @@ fn drawNowPlaying(gpa: std.mem.Allocator, w: *std.Io.Writer, th: theme_mod.Theme
     {
         try w.print("{s}│{s} ", .{ th.accent, th.reset });
         const room = inner -| 1;
-        const pos = pl.timePos() orelse 0;
-        const dur = pl.duration() orelse 0;
         const frac: f64 = if (dur > 0) std.math.clamp(pos / dur, 0, 1) else 0;
 
         var time_buf: [128]u8 = undefined;
@@ -3298,18 +3366,19 @@ fn drawNowPlaying(gpa: std.mem.Allocator, w: *std.Io.Writer, th: theme_mod.Theme
         while (vbi < 10) : (vbi += 1) {
             try vw.writeAll(if (vbi < filled_vol) "▮" else "▯");
         }
-        var pos_buf: [16]u8 = undefined;
-        var dur_buf: [16]u8 = undefined;
-        const time_str = if (muted)
-            std.fmt.bufPrint(&time_buf, "  {s} / {s}  vol {s} mute", .{ fmtTime(&pos_buf, pos), fmtTime(&dur_buf, dur), vw.buffered() }) catch ""
+        const show_volume = room >= elapsed.len + duration.len + 30;
+        const time_str = if (!show_volume)
+            (if (room >= elapsed.len + duration.len + 9)
+                std.fmt.bufPrint(&time_buf, "  {s} / {s}", .{ elapsed, duration }) catch ""
+            else
+                std.fmt.bufPrint(&time_buf, "  {s}", .{elapsed}) catch "")
+        else if (muted)
+            std.fmt.bufPrint(&time_buf, "  {s} / {s}  vol {s} mute", .{ elapsed, duration, vw.buffered() }) catch ""
         else
-            std.fmt.bufPrint(&time_buf, "  {s} / {s}  vol {s} {d:>3}", .{ fmtTime(&pos_buf, pos), fmtTime(&dur_buf, dur), vw.buffered(), vol }) catch "";
-        const time_cols = visibleCols(time_str);
-
-        const bar_room = room -| time_cols;
+            std.fmt.bufPrint(&time_buf, "  {s} / {s}  vol {s} {d:>3}", .{ elapsed, duration, vw.buffered(), vol }) catch "";
+        const bar_room = room -| visibleCols(time_str);
         state.np_bar_cols = bar_room;
-        const vol_at = std.mem.indexOf(u8, time_str, "vol ") orelse 0;
-        state.np_vol_x = 2 + bar_room + visibleCols(time_str[0 .. vol_at + 4]);
+        if (std.mem.indexOf(u8, time_str, "vol ")) |vol_at| state.np_vol_x = 2 + bar_room + vol_at + 4;
         const filled: usize = @intFromFloat(@as(f64, @floatFromInt(bar_room)) * frac);
         var k: usize = 0;
         try w.writeAll(th.accent_strong);
@@ -3347,7 +3416,7 @@ fn drawNowPlaying(gpa: std.mem.Allocator, w: *std.Io.Writer, th: theme_mod.Theme
         const text_room = room -| used_n;
         if (nextIndex(state)) |ni| {
             const nt = state.queue[ni];
-            const sep = " — ";
+            const sep = if (nt.artist.len > 0) " — " else "";
             const fit = fitTitleArtist(nt.title, nt.artist, text_room, visibleCols(sep));
             try w.writeAll(fit.title);
             try w.print("{s}{s}{s}{s}", .{ th.dim, sep, fit.artist, th.reset });
@@ -3476,6 +3545,61 @@ test "typing rows put playlists before suggestions and filter by query" {
     try testing.expectEqualStrings("nina simone", selectedSuggestion(&st).?);
 }
 
+test "search hints follow focus and match the action on enter" {
+    var songs = [_]api.Track{.{ .title = "唱", .artist = "Ado", .source = .local, .uri = "song.mp3" }};
+    var suggestions = [_][]const u8{"ado 唱"};
+    var st: State = .{ .local_hits = &songs, .suggestions = &suggestions };
+    defer st.query.deinit(testing.allocator);
+    try st.query.appendSlice(testing.allocator, "ado ");
+    try testing.expectEqualStrings("ado 唱", completion(&st));
+    try testing.expect(std.mem.startsWith(u8, mainHint(&st, 1), "tab accept"));
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try drawSearchRow(&w, theme_mod.default, 22, &st);
+    try testing.expectEqual(@as(usize, 24), visibleCols(std.mem.trimEnd(u8, w.buffered(), "\r\n")));
+    for ([_][]const u8{ "⏎ open", "⏎ play", "⏎ search" }, 0..) |action, row| {
+        st.sel_row = row;
+        try testing.expect(std.mem.startsWith(u8, mainHint(&st, 1), action));
+    }
+    st.phase = .results;
+    st.tracks = &songs;
+    try testing.expect(std.mem.startsWith(u8, mainHint(&st, 0), "⏎ play"));
+    songs[0] = .{ .title = "next", .artist = "", .kind = "More" };
+    try testing.expect(std.mem.startsWith(u8, mainHint(&st, 0), "⏎ load more"));
+    songs[0].browse_id = "album";
+    try testing.expect(std.mem.startsWith(u8, mainHint(&st, 0), "⏎ open"));
+}
+
+test "mode controls fit narrow terminals and stay clickable" {
+    var st: State = .{ .scope = .youtube, .filter = .artists };
+    var buf: [1024]u8 = undefined;
+    for (24..110) |width| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try drawModeLine(&w, theme_mod.default, width - 2, &st);
+        const line = std.mem.trimEnd(u8, w.buffered(), "\r\n");
+        try testing.expectEqual(width, visibleCols(line));
+        if (width == 24) {
+            try testing.expectEqual(@as(usize, 2), st.mode_hit_len);
+            try testing.expect(st.mode_hits[0].target.scope == .library);
+            try testing.expect(st.mode_hits[1].target.filter == .all);
+        }
+        if (width == 80) try testing.expectEqual(@as(usize, 8), st.mode_hit_len);
+        for (st.mode_hits[0..st.mode_hit_len]) |hit| {
+            try testing.expect(hit.x + hit.w < width);
+        }
+    }
+}
+
+test "short windows keep a track row and one visible selection" {
+    for (2..32) |available| {
+        const rows = footerRows(available);
+        try testing.expect(rows > 0 and rows < available);
+    }
+    try testing.expectEqual(@as(usize, 1), footerRows(6));
+    try testing.expectEqual(@as(usize, 4), footerRows(7));
+    try testing.expectEqual(@as(usize, 6), footerRows(9));
+}
+
 test "playlist and picker rows stay inside the frame" {
     var tracks = [_]api.Track{
         .{ .video_id = "a", .title = "うっせぇわ", .artist = "Ado", .kind = "Song" },
@@ -3502,6 +3626,32 @@ test "playlist and picker rows stay inside the frame" {
     rows = 0;
     while (it2.next()) |line| : (rows += 1) try testing.expectEqual(inner + 2, visibleCols(line));
     try testing.expectEqual(@as(usize, 6), rows);
+}
+
+test "picker follows selection through wrap, resize, mouse and typing" {
+    var lists = [_]playlist.Entry{ .{ .name = "first" }, .{ .name = "second" }, .{ .name = "last" } };
+    var st: State = .{ .playlists = &lists, .body_top = 3, .body_rows = 2 };
+    defer st.picker_name.deinit(testing.allocator);
+    openPicker(&st, .{ .title = "Demo", .artist = "Artist", .video_id = "x" });
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    _ = try handlePicker(testing.allocator, &st, .up);
+    try drawPicker(&w, theme_mod.default, 38, st.body_rows, &st);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "▸ ＋ new:") != null);
+
+    _ = try handleMouse(testing.allocator, testing.allocator, testing.io, &st, .{ .button = 0, .x = 4, .y = 4, .press = true });
+    try testing.expectEqual(@as(usize, 2), st.picker_sel);
+    w.end = 0;
+    try drawPicker(&w, theme_mod.default, 38, 1, &st);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "▸ last") != null);
+    _ = try handlePicker(testing.allocator, &st, .{ .text = "mix" });
+    w.end = 0;
+    try drawPicker(&w, theme_mod.default, 38, 1, &st);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "▸ ＋ new: mix") != null);
+    _ = try handlePicker(testing.allocator, &st, .down);
+    w.end = 0;
+    try drawPicker(&w, theme_mod.default, 38, 2, &st);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "▸ first") != null);
 }
 
 test "fmtTime formats mm:ss and clamps negatives" {
