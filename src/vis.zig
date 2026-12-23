@@ -65,7 +65,7 @@ pub const Meter = struct {
     }
 };
 
-pub const builtin_names = [_][]const u8{ "cover", "bars", "hypercube", "ellipses", "ripple", "plasma", "orbit", "halftone", "rain" };
+pub const builtin_names = [_][]const u8{ "cover", "bars", "hypercube", "ellipses", "ripple", "plasma", "orbit", "halftone", "rain", "knot", "gyro" };
 
 const ALIASES = [_][2][]const u8{ .{ "cube", "hypercube" }, .{ "rings", "ripple" }, .{ "dither", "orbit" }, .{ "warp", "plasma" } };
 
@@ -98,11 +98,14 @@ pub const Motion = struct {
     beat: f32 = 0,
     glow: f32 = 0,
     exposure: f32 = 0,
-    cover_key: u64 = 0,
     tone: f32 = 0,
     form: f32 = 0,
     rain: f32 = 0,
     density: f32 = 0,
+    spin: f32 = 0,
+    tilt: f32 = 0,
+    pulse: f32 = 0,
+    shine: f32 = 0,
     flip: f32 = 0,
     bar: [MAX_BARS]f32 = @splat(0),
     peak: [MAX_BARS]f32 = @splat(0),
@@ -110,35 +113,30 @@ pub const Motion = struct {
 
 pub const Buffers = struct {
     cells: []Cell = &.{},
-    dots: []u8 = &.{},
-    dot_class: []Class = &.{},
     glow: []f32 = &.{},
     gw: usize = 0,
     gh: usize = 0,
+    cover_key: ?u64 = null,
 
     pub fn canvas(self: *Buffers, gpa: std.mem.Allocator, w: usize, h: usize) !Canvas {
         const n = w * h;
         if (self.cells.len < n) {
             self.deinit(gpa);
+            errdefer self.deinit(gpa);
             self.cells = try gpa.alloc(Cell, n);
-            self.dots = try gpa.alloc(u8, n);
-            self.dot_class = try gpa.alloc(Class, n);
             self.glow = try gpa.alloc(f32, n * 8);
         }
         if (self.gw != w or self.gh != h) {
             @memset(self.glow[0 .. n * 8], 0);
             self.gw = w;
             self.gh = h;
+            self.cover_key = null;
         }
-        var cv: Canvas = .{ .w = w, .h = h, .cells = self.cells[0..n], .dots = self.dots[0..n], .dot_class = self.dot_class[0..n], .glow = self.glow[0 .. n * 8] };
-        cv.clear();
-        return cv;
+        return .{ .w = w, .h = h, .cells = self.cells[0..n], .glow = self.glow[0 .. n * 8], .cover_key = &self.cover_key };
     }
 
     pub fn deinit(self: *Buffers, gpa: std.mem.Allocator) void {
         gpa.free(self.cells);
-        gpa.free(self.dots);
-        gpa.free(self.dot_class);
         gpa.free(self.glow);
         self.* = .{};
     }
@@ -148,14 +146,12 @@ pub const Canvas = struct {
     w: usize,
     h: usize,
     cells: []Cell,
-    dots: []u8,
-    dot_class: []Class,
-    glow: []f32 = &.{},
+    glow: []f32,
+    cover_key: *?u64,
 
     fn clear(self: *Canvas) void {
+        self.cover_key.* = null;
         @memset(self.cells, .{});
-        @memset(self.dots, 0);
-        @memset(self.dot_class, .none);
     }
 
     pub fn at(self: *const Canvas, x: usize, y: usize) Cell {
@@ -172,26 +168,11 @@ pub const Canvas = struct {
 
     const DOT = [4][2]u8{ .{ 0x01, 0x08 }, .{ 0x02, 0x10 }, .{ 0x04, 0x20 }, .{ 0x40, 0x80 } };
 
-    fn dot(self: *Canvas, px: f32, py: f32, class: Class) void {
-        if (!(px >= 0 and py >= 0)) return;
-        const x: usize = @intFromFloat(px + 0.5);
-        const y: usize = @intFromFloat(py + 0.5);
-        if (x >= self.w * 2 or y >= self.h * 4) return;
-        const i = (y / 4) * self.w + x / 2;
-        self.dots[i] |= DOT[y % 4][x % 2];
-        if (@backingInt(class) > @backingInt(self.dot_class[i])) self.dot_class[i] = class;
-    }
-
-    fn line(self: *Canvas, x0: f32, y0: f32, x1: f32, y1: f32, class: Class) void {
-        const span = @max(@abs(x1 - x0), @abs(y1 - y0));
-        if (!std.math.isFinite(span)) return;
-        const n: usize = @intFromFloat(@min(@max(span, 1), 4096));
-        const nf: f32 = @floatFromInt(n);
-        var i: usize = 0;
-        while (i <= n) : (i += 1) {
-            const f: f32 = @as(f32, @floatFromInt(i)) / nf;
-            self.dot(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, class);
-        }
+    fn dot(self: *Canvas, x: usize, y: usize, class: Class) void {
+        const cell = &self.cells[(y / 4) * self.w + x / 2];
+        if (cell.class == .none) cell.cp = 0x2800;
+        cell.cp |= DOT[y % 4][x % 2];
+        if (@backingInt(class) > @backingInt(cell.class)) cell.class = class;
     }
 
     fn fade(self: *Canvas, k: f32, steps: usize) void {
@@ -200,40 +181,25 @@ pub const Canvas = struct {
         for (self.glow) |*g| g.* *= f;
     }
 
-    fn spark(self: *Canvas, px: f32, py: f32, v: f32) void {
-        if (!(px >= 0 and py >= 0)) return;
-        const x: usize = @intFromFloat(px + 0.5);
-        const y: usize = @intFromFloat(py + 0.5);
-        if (x >= self.w * 2 or y >= self.h * 4) return;
-        const g = &self.glow[y * self.w * 2 + x];
-        g.* = @max(g.*, v);
-    }
-
-    fn beam(self: *Canvas, x0: f32, y0: f32, x1: f32, y1: f32, v: f32, halo: f32) void {
+    fn beam(self: *Canvas, x0: f32, y0: f32, x1: f32, y1: f32, v: f32) void {
         const span = @max(@abs(x1 - x0), @abs(y1 - y0));
         if (!std.math.isFinite(span)) return;
-        const n: usize = @intFromFloat(@min(@max(span, 1), 4096));
+        const n: usize = @intFromFloat(std.math.clamp(@ceil(span), 1, 4096));
         for (0..n + 1) |i| {
             const f = ff(i) / ff(n);
-            const x = x0 + (x1 - x0) * f;
-            const y = y0 + (y1 - y0) * f;
-            self.spark(x, y, v);
-            if (halo == 0) continue;
-            self.spark(x + 1, y, v * halo);
-            self.spark(x - 1, y, v * halo);
-            self.spark(x, y + 1, v * halo);
-            self.spark(x, y - 1, v * halo);
+            const px = x0 + (x1 - x0) * f + 0.5;
+            const py = y0 + (y1 - y0) * f + 0.5;
+            if (px < 0 or py < 0 or px >= ff(self.w * 2) or py >= ff(self.h * 4)) continue;
+            const x: usize = @intFromFloat(px);
+            const y: usize = @intFromFloat(py);
+            self.dot(x, y, byLevel(v));
+            const g = &self.glow[y * self.w * 2 + x];
+            g.* = @max(g.*, v);
         }
     }
 
-    fn glowAt(self: Canvas, x: f32, y: f32) f32 {
-        return self.glow[@as(usize, @intFromFloat(y)) * self.w * 2 + @as(usize, @intFromFloat(x))];
-    }
-
-    fn flushDots(self: *Canvas) void {
-        for (self.dots, 0..) |b, i| {
-            if (b != 0) self.cells[i] = .{ .cp = 0x2800 + @as(u21, b), .class = self.dot_class[i] };
-        }
+    fn glowAt(self: Canvas, x: usize, y: usize) f32 {
+        return self.glow[y * self.w * 2 + x];
     }
 };
 
@@ -261,8 +227,8 @@ pub fn render(cv: *Canvas, which: usize, flipbooks: []const Flipbook, m: *Motion
     if (which != m.last_which) {
         @memset(cv.glow, 0);
         m.last_which = which;
-        m.cover_key = 0;
     }
+    if (which != COVER) cv.clear();
     switch (which) {
         0 => cover(cv, m, a, steps, art),
         1 => bars(cv, m, a, steps),
@@ -273,6 +239,8 @@ pub fn render(cv: *Canvas, which: usize, flipbooks: []const Flipbook, m: *Motion
         6 => orbit(cv, m, a, steps),
         7 => halftone(cv, m, a, steps),
         8 => rain(cv, m, a, steps),
+        9 => sculpture(cv, m, a, steps, false),
+        10 => sculpture(cv, m, a, steps, true),
         else => {
             const i = which - builtin_names.len;
             if (i < flipbooks.len) flipbook(cv, &flipbooks[i], m, a, steps) else bars(cv, m, a, steps);
@@ -297,44 +265,42 @@ fn smooth(x: f32) f32 {
     return k * k * (3 - 2 * k);
 }
 
-const Bars = struct {
-    x0: f32,
-    pitch: f32,
-    bw: f32,
-    n: usize,
-    h: f32,
-    bar: *const [MAX_BARS]f32,
-    peak: *const [MAX_BARS]f32,
-
-    fn at(k: Bars, x: f32, y: f32) f32 {
-        const rel = x - k.x0;
-        if (rel < 0) return 0;
-        const i: usize = @intFromFloat(rel / k.pitch);
-        if (i >= k.n or rel - ff(i) * k.pitch >= k.bw) return 0;
-        const up = (k.h - 1 - y) / k.h;
-        const v = k.bar[i];
-        if (k.peak[i] > 0.03 and @abs(up - k.peak[i]) * k.h < 0.5) return 1;
-        if (up > v) return if (y == k.h - 1) 0.25 else 0;
-        const r = up / @max(v, 0.001);
-        return 0.18 + 0.82 * r * @sqrt(r) * (0.5 + 0.5 * v);
-    }
-};
-
 fn bars(cv: *Canvas, m: *Motion, a: Audio, steps: usize) void {
-    const w = ff(cv.w * 2);
-    const n: usize = @intFromFloat(std.math.clamp(@floor(w / 5), 1, MAX_BARS));
-    const pitch = @floor(w / ff(n));
-    const bw = @max(1, pitch - @max(1, @floor(pitch / 3)));
-    for (0..n) |i| {
-        const u = if (n > 1) ff(i) / ff(n - 1) else 0.5;
-        const target: f32 = if (a.paused) 0 else std.math.clamp(a.band(u) * (0.88 + 0.2 * a.beat), 0, 1);
+    for (0..MAX_BARS) |i| {
+        const target: f32 = if (a.paused) 0 else @min(1, a.band(ff(i) / (MAX_BARS - 1)) * (0.88 + 0.2 * a.beat));
         for (0..steps) |_| {
             m.bar[i] += (target - m.bar[i]) * (if (target > m.bar[i]) @as(f32, 0.7) else 0.2);
             m.peak[i] = @max(m.peak[i] - 0.012, m.bar[i]);
         }
     }
-    const k: Bars = .{ .x0 = @floor((w - pitch * ff(n) + pitch - bw) / 2), .pitch = pitch, .bw = bw, .n = n, .h = ff(cv.h * 4), .bar = &m.bar, .peak = &m.peak };
-    shadeWith(cv, k, Bars.at, true);
+    const min_pitch: usize = if (cv.w < 48) 2 else 3;
+    const pitch = @max(min_pitch, (cv.w + MAX_BARS) / MAX_BARS);
+    const n = @max(1, (cv.w + 1) / pitch);
+    const x0 = (cv.w + 1 - n * pitch) / 2;
+    const height = ff(cv.h * 4 - 1);
+    for (0..n) |i| {
+        const idx = if (n > 1) (i * (MAX_BARS - 1) + (n - 1) / 2) / (n - 1) else MAX_BARS / 2;
+        const top: usize = @intFromFloat(m.bar[idx] * height + 0.5);
+        const peak: usize = @intFromFloat(m.peak[idx] * height + 0.5);
+        const x = x0 + i * pitch;
+        for (0..peak / 4 + 1) |row| {
+            const y = cv.h - 1 - row;
+            var bits: u8 = 0;
+            for (0..4) |j| {
+                const up = row * 4 + j;
+                const pair = Canvas.DOT[3 - j];
+                if (up == peak or up == top or (up < top and up * 3 >= top * 2)) {
+                    bits |= pair[0] | pair[1];
+                } else if (up < top) {
+                    bits |= pair[j % 2];
+                }
+            }
+            if (bits == 0) continue;
+            const class: Class = if (peak > 0 and row == peak / 4) .strong else if (row * 8 >= top and top > 0) .accent else .dim;
+            const start = y * cv.w + x;
+            @memset(cv.cells[start..][0 .. pitch - 1], .{ .cp = 0x2800 + @as(u21, bits), .class = class });
+        }
+    }
 }
 
 fn turn(v: *[4]f32, i: usize, j: usize, ang: f32) void {
@@ -353,10 +319,10 @@ const Core = struct {
     lx: f32,
     ly: f32,
 
-    fn at(k: Core, x: f32, y: f32) f32 {
+    fn at(k: Core, x: usize, y: usize) f32 {
         const trail = k.cv.glowAt(x, y);
-        const nx = (x - k.w / 2) / k.r;
-        const ny = (y - k.h / 2) / k.r;
+        const nx = (ff(x) - k.w / 2) / k.r;
+        const ny = (ff(y) - k.h / 2) / k.r;
         const d2 = nx * nx + ny * ny;
         if (d2 >= 1) return trail;
         const lit = nx * k.lx + ny * k.ly + @sqrt(1 - d2) * 0.7;
@@ -390,19 +356,14 @@ fn hypercube(cv: *Canvas, m: *Motion, a: Audio, steps: usize) void {
         const s3 = 4.2 / (4.2 + v[2] * s4);
         p[i] = .{ w / 2 + v[0] * s4 * s3 * size, h / 2 + v[1] * s4 * s3 * size, v[3] };
     }
-    for (0..16) |i| for (i + 1..16) |j| {
-        if (@popCount(i ^ j) != 1) continue;
-        const depth = (p[i][2] + p[j][2]) / 2;
-        cv.beam(p[i][0], p[i][1], p[j][0], p[j][1], 0.35 + 0.3 * std.math.clamp((depth + 2) / 4, 0, 1), 0.45);
-    };
     const core: Core = .{ .cv = cv.*, .w = w, .h = h, .r = @min(w, h) * (0.07 + 0.06 * a.low() + 0.04 * m.beat), .lx = @sin(m.ay) * 0.6, .ly = @cos(m.ax) * 0.4 };
     shade(cv, core, Core.at);
-    for (0..16) |i| for (i + 1..16) |j| {
-        if (@popCount(i ^ j) != 1) continue;
+    for (0..16) |i| for (0..4) |bit| {
+        const j = i | (@as(usize, 1) << @intCast(bit));
+        if (j == i) continue;
         const depth = (p[i][2] + p[j][2]) / 2;
-        cv.line(p[i][0], p[i][1], p[j][0], p[j][1], if (depth > 0.4) .strong else if (depth > -0.4) .accent else .dim);
+        cv.beam(p[i][0], p[i][1], p[j][0], p[j][1], std.math.clamp(0.5 + 0.4 * depth, 0.18, 1));
     };
-    cv.flushDots();
 }
 
 const ELL = [_][2]f32{ .{ 1, 2 }, .{ 2, 3 }, .{ 3, 2 }, .{ 1, 3 }, .{ 3, 4 } };
@@ -413,11 +374,12 @@ fn ellipses(cv: *Canvas, m: *Motion, a: Audio, steps: usize) void {
         m.orbit = wrap(m.orbit + speed);
         m.beat += (a.beat - m.beat) * 0.5;
     }
-    cv.fade(0.62, steps);
+    cv.fade(0.48, steps);
+    shade(cv, cv.*, Canvas.glowAt);
     const w = ff(cv.w * 2);
     const h = ff(cv.h * 4);
     const t = m.orbit;
-    const N = 200;
+    const n: usize = @intFromFloat(std.math.clamp(@max(w, h), 72, 240));
     for (ELL, 0..) |r, k| {
         const kf = ff(k);
         const e = if (a.paused) 0.2 else a.band((kf + 0.5) / ELL.len);
@@ -430,18 +392,22 @@ fn ellipses(cv: *Canvas, m: *Motion, a: Audio, steps: usize) void {
         const s = @sin(tilt);
         var px: f32 = 0;
         var py: f32 = 0;
-        for (0..N + 1) |i| {
-            const u = ff(i) / N * std.math.tau;
+        const head: usize = @intFromFloat(@mod(t * 0.23 + kf * 0.37, 1) * ff(n));
+        for (0..n + 1) |i| {
+            const u = ff(i) / ff(n) * std.math.tau;
             const lx = @sin(r[0] * u + ph);
             const ly = @sin(r[1] * u);
             const x = cx + (lx * c - ly * s) * w * 0.46 * reach;
             const y = cy + (lx * s + ly * c) * h * 0.44 * reach;
-            if (i > 0) cv.beam(px, py, x, y, 0.4 + 0.6 * e, 0.25);
+            if (i > 0) {
+                const age = if (head >= i) head - i else head + n - i;
+                const light = @max(0, 1 - 5 * ff(age) / ff(n));
+                cv.beam(px, py, x, y, 0.14 + 0.42 * e + light * light * (0.7 + 0.3 * m.beat));
+            }
             px = x;
             py = y;
         }
     }
-    shade(cv, cv.*, Canvas.glowAt);
 }
 
 const Pond = struct {
@@ -465,9 +431,10 @@ const Pond = struct {
             const ex = u - r.u * k.aspect;
             const ey = v - r.v;
             const off = @sqrt(ex * ex + ey * ey) - r.age * 0.3;
-            if (@abs(off) > 0.1) continue;
-            const env = r.power * @exp(-r.age * 0.8) * (1 - @abs(off) / 0.1);
-            lit += env * @max(0, @cos(off * 70));
+            if (off > 0.04 or off < -0.11) continue;
+            const crest = smooth(1 - @abs(off) * 30);
+            const echo = smooth(1 - @abs(off + 0.075) * 32);
+            lit += r.power * (crest + 0.32 * echo);
         }
         return std.math.clamp((lit - 0.05) * 1.1, 0, 1);
     }
@@ -477,7 +444,10 @@ fn ripple(cv: *Canvas, m: *Motion, a: Audio, steps: usize) void {
     const speed: f32 = if (a.paused) 0.01 else 0.05 + a.level * 0.12;
     for (0..steps) |_| {
         m.ring = wrap(m.ring + speed);
-        for (&m.ripples) |*r| r.age += TICK_SECONDS;
+        for (&m.ripples) |*r| {
+            r.age += TICK_SECONDS;
+            r.power *= @exp(-0.8 * TICK_SECONDS);
+        }
         m.calm += TICK_SECONDS;
     }
     if (steps > 0 and !a.paused and (a.beat > 0.95 or m.calm > 1.8)) {
@@ -518,7 +488,7 @@ const Plasma = struct {
         const g = smooth(smooth((s + 4) / 8));
         const f = g * g;
         const band = @abs(@mod(f * 5 + t * 0.15, 1) - 0.5);
-        const ridge: f32 = if (band > 0.46) 0.3 * k.hi else 0;
+        const ridge = 0.36 * k.hi * smooth((band - 0.41) / 0.09);
         return std.math.clamp(f * k.amp + ridge, 0, 1);
     }
 };
@@ -552,17 +522,11 @@ const BAYER = [8][8]u8{
     .{ 63, 31, 55, 23, 61, 29, 53, 21 },
 };
 
-fn shade(cv: *Canvas, ctx: anytype, comptime sample: fn (@TypeOf(ctx), f32, f32) f32) void {
-    shadeWith(cv, ctx, sample, false);
-}
-
 const Soft = struct {
     g: []const f32,
     n: usize,
 
-    fn at(k: Soft, x: f32, y: f32) f32 {
-        const xi: usize = @intFromFloat(x);
-        const yi: usize = @intFromFloat(y);
+    fn at(k: Soft, xi: usize, yi: usize) f32 {
         const i = (yi / 2) * k.n + xi / 2;
         const fx = ff(xi & 1) * 0.5;
         const fy = ff(yi & 1) * 0.5;
@@ -580,24 +544,21 @@ fn shadeSoft(cv: *Canvas, ctx: anytype, comptime sample: fn (@TypeOf(ctx), f32, 
     shade(cv, Soft{ .g = cv.glow, .n = n }, Soft.at);
 }
 
-fn shadeWith(cv: *Canvas, ctx: anytype, comptime sample: fn (@TypeOf(ctx), f32, f32) f32, comptime lit: bool) void {
+fn shade(cv: *Canvas, ctx: anytype, comptime sample: fn (@TypeOf(ctx), usize, usize) f32) void {
     for (0..cv.h) |cy| for (0..cv.w) |cx| {
         var bits: u8 = 0;
         var sum: f32 = 0;
-        var on: f32 = 0;
-        for (0..4) |sy| for (0..2) |sx| {
+        inline for (0..4) |sy| inline for (0..2) |sx| {
             const dx = cx * 2 + sx;
             const dy = cy * 4 + sy;
-            const v = sample(ctx, ff(dx), ff(dy));
+            const v = sample(ctx, dx, dy);
             if (v * 64 > ff(BAYER[dy & 7][dx & 7]) + 0.5) {
                 bits |= Canvas.DOT[sy][sx];
-                on += 1;
-                if (lit) sum += v;
             }
-            if (!lit) sum += v;
+            sum += v;
         };
         if (bits == 0) continue;
-        const avg = if (lit) sum / on else sum / 8;
+        const avg = sum / 8;
         const class: Class = if (avg > 0.72) .strong else if (avg > 0.38) .accent else .dim;
         cv.cells[cy * cv.w + cx] = .{ .cp = 0x2800 + @as(u21, bits), .class = class };
     };
@@ -605,7 +566,7 @@ fn shadeWith(cv: *Canvas, ctx: anytype, comptime sample: fn (@TypeOf(ctx), f32, 
 
 const DIM_LEVEL = 0.5;
 
-fn diffuse(cv: *Canvas, ctx: anytype, comptime sample: fn (@TypeOf(ctx), f32, f32) f32) void {
+fn diffuse(cv: *Canvas) void {
     const DW = 1024;
     const cw = @min(cv.w, DW / 2);
     var err: [3][DW + 5]f32 = @splat(@splat(0));
@@ -617,7 +578,7 @@ fn diffuse(cv: *Canvas, ctx: anytype, comptime sample: fn (@TypeOf(ctx), f32, f3
         @memset(sum[0..cw], 0);
         @memset(top[0..cw], 0);
         for (0..4) |sy| for (0..cw * 2) |x| {
-            const v = sample(ctx, ff(x), ff(cy * 4 + sy));
+            const v = cv.glowAt(x, cy * 4 + sy);
             sum[x / 2] += v;
             top[x / 2] = @max(top[x / 2], v);
         };
@@ -626,7 +587,7 @@ fn diffuse(cv: *Canvas, ctx: anytype, comptime sample: fn (@TypeOf(ctx), f32, f3
             for (0..cw * 2) |n| {
                 const x = if (back) cw * 2 - 1 - n else n;
                 const q: f32 = if (top[x / 2] < DIM_LEVEL) DIM_LEVEL else 1;
-                const want = sample(ctx, ff(x), ff(cy * 4 + sy)) + err[0][x + 2];
+                const want = cv.glowAt(x, cy * 4 + sy) + err[0][x + 2];
                 const on = want > q / 2;
                 if (on) bits[x / 2] |= Canvas.DOT[sy][x & 1];
                 const e = (want - @as(f32, if (on) q else 0)) / 8;
@@ -658,81 +619,67 @@ const FORM_FADE_S = 3.0;
 
 const Forms = struct {
     f: Field,
-    a: usize,
-    b: usize,
+    cx: f32,
+    cy: f32,
+    mx: f32,
+    my: f32,
+    light: [3]f32,
     mix: f32,
 
     fn at(k: Forms, x: f32, y: f32) f32 {
         const u = x / k.f.h;
         const v = y / k.f.h;
-        const p = form(k.f, k.a, u, v);
-        const q = if (k.mix > 0) form(k.f, k.b, u, v) else p;
+        const p = if (k.mix < 1) k.planet(u, v) else 0;
+        const q = if (k.mix > 0) waves(k.f, u, v) else 0;
         const val = std.math.clamp((p + (q - p) * k.mix) * k.f.amp, 0, 1);
         if (val > 0.03) return val;
         const xi: u32 = @intFromFloat(x);
         const yi: u32 = @intFromFloat(y);
         const star = mix32(xi *% 7919 +% yi, 3);
         if (star % 1000 >= 3) return val;
-        return if (@sin(k.f.t * 2.5 + ff(star % 97)) > -0.2) 1 else val;
+        return @max(val, 0.55 + 0.45 * @sin(k.f.t * 2.5 + ff(star % 97)));
     }
 
-    fn form(c: Field, which: usize, u: f32, v: f32) f32 {
+    fn planet(k: Forms, u: f32, v: f32) f32 {
+        const dx = u - k.cx;
+        const dy = v - k.cy;
+        const r = 0.34 + 0.06 * k.f.amp;
+        const nx = dx / r;
+        const ny = dy / r;
+        const d2 = nx * nx + ny * ny;
+        const mr = @max(@min(2.5 / k.f.h, 0.12), 0.06 + 0.02 * k.f.beat);
+        const mx = (dx - k.mx) / mr;
+        const my = (dy - k.my) / mr;
+        const md2 = mx * mx + my * my;
+        const lx, const ly, const lz = k.light;
+        if (md2 < 1 and (k.my >= 0 or d2 >= 1)) {
+            const lit = mx * lx + my * ly + @sqrt(1 - md2) * lz;
+            return 0.45 + 0.55 * @max(lit, 0);
+        }
+        const ox = dx / 0.62;
+        const oy = dy / 0.16;
+        const dist = @abs(ox * ox + oy * oy - 1);
+        const track = @max(0, 1 - dist / std.math.clamp(14 / k.f.h, 0.065, 0.55));
+        if (d2 >= 1) return track * (if (dy > 0) @as(f32, 0.85) else 0.45);
+        const nz = @sqrt(1 - d2);
+        const lit = @max(0, nx * lx + ny * ly + nz * lz);
+        const bands = 0.08 * @sin(ny * 9 + k.f.t * 2);
+        const rim = (1 - nz) * (1 - nz);
+        const surface = 0.06 + smooth(lit + bands) * 0.93 + rim * 0.42;
+        return if (dy > 0) @max(surface, track * 0.92) else surface;
+    }
+
+    fn waves(c: Field, u: f32, v: f32) f32 {
         const mid = 0.5 * c.w / c.h;
-        return smooth(switch (which) {
-            0 => blk: {
-                const r = 0.34 + 0.06 * c.amp;
-                const cx = mid + 0.08 * @sin(c.t * 0.7);
-                const cy = 0.5 + 0.05 * @cos(c.t * 0.9);
-                const nx = (u - cx) / r;
-                const ny = (v - cy) / r;
-                const d2 = nx * nx + ny * ny;
-                const lx = @sin(c.t * 1.3);
-                const ly = -0.45;
-                const lz = @cos(c.t * 1.3) * 0.6 + 0.5;
-                const ll = @sqrt(lx * lx + ly * ly + lz * lz);
-                const th = c.t * 0.9;
-                const mx = cx + 0.62 * @cos(th);
-                const my = cy + 0.16 * @sin(th);
-                const mr = 0.055 + 0.015 * c.beat;
-                const behind = @sin(th) < 0;
-                const ox = (u - cx) / 0.62;
-                const oy = (v - cy) / 0.16;
-                const track = @abs(ox * ox + oy * oy - 1) < 0.05;
-                const mnx = (u - mx) / mr;
-                const mny = (v - my) / mr;
-                const md2 = mnx * mnx + mny * mny;
-                if (md2 < 1 and !(behind and d2 < 1)) {
-                    const mlit = (mnx * lx + mny * ly + @sqrt(1 - md2) * lz) / ll;
-                    break :blk 0.15 + 0.85 * @max(mlit, 0);
-                }
-                if (d2 >= 1) break :blk if (track) 0.32 else 0;
-                if (track and v > cy) break :blk 0.45;
-                const nz = @sqrt(1 - d2);
-                const lit = (nx * lx + ny * ly + nz * lz) / ll;
-                const bands = 0.08 * @sin(ny * 9 + c.t * 2);
-                break :blk @max(lit, 0) * 0.95 + bands + std.math.pow(f32, @max(lit, 0), 18) * 0.4;
-            },
-            1 => blk: {
-                const ax = mid + 0.35 * @sin(c.t * 1.1);
-                const ay = 0.5 + 0.3 * @cos(c.t * 0.8);
-                const bx = mid + 0.45 * @cos(c.t * 0.6 + 2);
-                const by = 0.5 + 0.35 * @sin(c.t * 1.3 + 1);
-                const d1 = @sqrt((u - ax) * (u - ax) + (v - ay) * (v - ay));
-                const d2 = @sqrt((u - bx) * (u - bx) + (v - by) * (v - by));
-                const wave = 0.5 + 0.25 * @sin(d1 * 18 - c.t * 3) + 0.25 * @sin(d2 * 14 + c.t * 2);
-                const fall = 1 - std.math.clamp(@min(d1, d2) * 1.4, 0, 1);
-                break :blk (wave * (0.3 + 0.7 * fall) - 0.12) / 0.7;
-            },
-            else => blk: {
-                const pull = 0.3 + 0.25 * c.amp;
-                const qx = @sin(u * 3.1 + c.t) + @sin(v * 2.3 - c.t * 0.6);
-                const qy = @cos(v * 3.7 - c.t * 0.8) + @sin(u * 1.9 + c.t * 0.4);
-                const rx = @sin((v + qy * pull) * 2.7 - c.t * 0.5);
-                const ry = @cos((u + qx * pull) * 2.2 + c.t * 0.3);
-                const w = @sin((u + (qx + rx) * pull) * 5 + c.t) * @cos((v + (qy + ry) * pull) * 4 - c.t * 0.7);
-                break :blk 0.5 + 0.55 * w;
-            },
-        });
+        const ax = mid + 0.35 * @sin(c.t * 1.1);
+        const ay = 0.5 + 0.3 * @cos(c.t * 0.8);
+        const bx = mid + 0.45 * @cos(c.t * 0.6 + 2);
+        const by = 0.5 + 0.35 * @sin(c.t * 1.3 + 1);
+        const d1 = @sqrt((u - ax) * (u - ax) + (v - ay) * (v - ay));
+        const d2 = @sqrt((u - bx) * (u - bx) + (v - by) * (v - by));
+        const wave = 0.5 + 0.25 * @sin(d1 * 18 - c.t * 3) + 0.25 * @sin(d2 * 14 + c.t * 2);
+        const fall = 1 - std.math.clamp(@min(d1, d2) * 1.4, 0, 1);
+        return smooth((wave * (0.3 + 0.7 * fall) - 0.12) / 0.7);
     }
 };
 
@@ -743,14 +690,24 @@ fn orbit(cv: *Canvas, m: *Motion, a: Audio, steps: usize) void {
         m.form = @mod(m.form + TICK_SECONDS, FORM_S * 2);
         m.beat += (a.beat - m.beat) * 0.4;
     }
-    const idx: usize = @intFromFloat(m.form / FORM_S);
-    const into = m.form - ff(idx) * FORM_S;
-    const k: Forms = .{ .f = field(cv, m, a), .a = idx % 2, .b = (idx + 1) % 2, .mix = smooth((into - (FORM_S - FORM_FADE_S)) / FORM_FADE_S) };
+    const into = @mod(m.form, FORM_S);
+    const fade = smooth((into - (FORM_S - FORM_FADE_S)) / FORM_FADE_S);
+    const t = m.drift;
+    const lx = @sin(t * 1.3);
+    const ly = -0.45;
+    const lz = @cos(t * 1.3) * 0.6 + 0.5;
+    const len = @sqrt(lx * lx + ly * ly + lz * lz);
+    const h = ff(cv.h * 4);
+    const k: Forms = .{
+        .f = .{ .w = ff(cv.w * 2), .h = h, .t = t, .amp = 0.6 + 0.6 * a.level, .beat = m.beat },
+        .mix = if (m.form < FORM_S) fade else 1 - fade,
+        .cx = ff(cv.w) / h + 0.08 * @sin(t * 0.7),
+        .cy = 0.5 + 0.05 * @cos(t * 0.9),
+        .mx = 0.62 * @cos(t * 0.9),
+        .my = 0.16 * @sin(t * 0.9),
+        .light = .{ lx / len, ly / len, lz / len },
+    };
     shadeSoft(cv, k, Forms.at);
-}
-
-fn field(cv: *const Canvas, m: *const Motion, a: Audio) Field {
-    return .{ .w = ff(cv.w * 2), .h = ff(cv.h * 4), .t = m.drift, .amp = 0.6 + 0.6 * a.level, .beat = m.beat };
 }
 
 fn halftone(cv: *Canvas, m: *Motion, a: Audio, steps: usize) void {
@@ -767,19 +724,19 @@ fn halftone(cv: *Canvas, m: *Motion, a: Audio, steps: usize) void {
         .beat = if (a.paused) 0 else m.beat,
         .e = if (a.paused) @splat(0.3) else .{ a.low(), a.band(0.5), a.band(0.85) },
     };
-    @memset(cv.glow, 0);
     const P: f32 = 7;
     const R = std.math.sqrt1_2;
-    const gw = ff(cv.w * 2);
-    const gh = ff(cv.h * 4);
+    const gw = f.w;
+    const gh = f.h;
     const nu: usize = @intFromFloat((gw + gh) * R / P + 1);
-    for (0..nu) |i| for (0..nu * 2) |j| {
+    for (0..nu) |i| for (0..nu + 1) |j| {
         const cu = (ff(i) + 0.5) * P;
         const cv_ = (ff(j) + 0.5) * P - gw * R;
         const x = (cu - cv_) * R;
         const y = (cu + cv_) * R;
         if (x < -P or y < -P or x > gw + P or y > gh + P) continue;
-        const r2 = tone(f, x, y) * P * P * 0.42;
+        const intensity = tone(f, x, y);
+        const r2 = intensity * P * P * 0.42;
         const r = @sqrt(r2);
         const x0: usize = @intFromFloat(std.math.clamp(x - r, 0, gw));
         const y0: usize = @intFromFloat(std.math.clamp(y - r, 0, gh));
@@ -788,10 +745,9 @@ fn halftone(cv: *Canvas, m: *Motion, a: Audio, steps: usize) void {
         for (y0..y1) |dy| for (x0..x1) |dx| {
             const du = (ff(dx) + ff(dy)) * R - cu;
             const dv = (ff(dy) - ff(dx)) * R - cv_;
-            if (du * du + dv * dv < r2 and @max(@abs(du), @abs(dv)) <= P / 2) cv.glow[dy * cv.w * 2 + dx] = 1;
+            if (du * du + dv * dv < r2 and @max(@abs(du), @abs(dv)) <= P / 2) cv.dot(dx, dy, byLevel(intensity));
         };
     };
-    shade(cv, cv.*, Canvas.glowAt);
 }
 
 fn tone(c: Field, x: f32, y: f32) f32 {
@@ -848,10 +804,96 @@ fn rain(cv: *Canvas, m: *Motion, a: Audio, steps: usize) void {
             const age = ff(k) / trail;
             const class: Class = if (k == 0) .strong else if (age < 0.3) .accent else .dim;
             const seed = if (k == 0 or mix32(xi, ri) % 7 == 0) cycle +% flick else cycle;
-            const g = RAIN_GLYPHS[mix32(xi *% 131 +% ri, seed) % RAIN_GLYPHS.len];
+            const glyphs: []const u8 = if (age > 0.8) ".:" else if (age > 0.6) "+-:=" else RAIN_GLYPHS;
+            const g = glyphs[mix32(xi *% 131 +% ri, seed) % glyphs.len];
             cv.put(@intCast(x), row, g, class);
         }
     }
+}
+
+const Solid = struct {
+    cv: *Canvas,
+    scale: f32,
+    shine: f32,
+
+    fn ball(s: Solid, p: [4]f32, radius: f32) void {
+        const cv = s.cv;
+        const cx = ff(cv.w) * 0.5 + p[0] * s.scale;
+        const cy = ff(cv.h) + p[1] * s.scale;
+        const r = @max(radius * s.scale, 0.52);
+        const inv = 1 / r;
+        const x0: usize = @intFromFloat(@max(0, (cx - r) * 2));
+        const y0: usize = @intFromFloat(@max(0, cy - r));
+        const x1: usize = @intFromFloat(@min(ff(cv.w * 2), (cx + r) * 2 + 1));
+        const y1: usize = @intFromFloat(@min(ff(cv.h * 2), cy + r + 1));
+        for (y0..y1) |y| {
+            const ny = (ff(y) + 0.5 - cy) * inv;
+            for (x0..x1) |x| {
+                const nx = (ff(x) * 0.5 + 0.25 - cx) * inv;
+                const d = 1 - nx * nx - ny * ny;
+                if (d <= 0) continue;
+                const nz = @sqrt(d);
+                const depth = 1 + p[2] + radius * nz;
+                const i = ((y / 2) * cv.w + x / 2) * 8 + (y % 2) * 4 + (x % 2) * 2;
+                if (depth <= cv.glow[i]) continue;
+                cv.glow[i] = depth;
+                const light = @max(0, -0.52 * nx - 0.72 * ny + 0.46 * nz);
+                var spec = @max(0, -0.30 * nx - 0.42 * ny + 0.86 * nz);
+                inline for (0..4) |_| spec *= spec;
+                const rim = (1 - nz) * (1 - nz);
+                cv.glow[i + 1] = 0.04 + 0.15 * depth + 0.55 * light + (0.45 + s.shine) * spec + 0.32 * rim;
+            }
+        }
+    }
+
+    fn finish(s: Solid) void {
+        const ramp = " .:-=+*oxO%#@";
+        for (s.cv.cells, 0..) |*cell, i| {
+            const g = s.cv.glow[8 * i ..][0..8];
+            const v = @min(1, (g[1] + g[3] + g[5] + g[7]) * 0.25);
+            const k: usize = @intFromFloat(v * (ramp.len - 1) + 0.5);
+            cell.* = if (k != 0) .{ .cp = ramp[k], .class = byLevel(v) } else .{};
+        }
+    }
+};
+
+fn sculpture(cv: *Canvas, m: *Motion, a: Audio, steps: usize, gyro: bool) void {
+    if (!a.paused) {
+        for (0..steps) |_| {
+            m.spin = @mod(m.spin + 0.019 + 0.034 * a.level + 0.025 * a.beat, std.math.tau);
+            m.tilt = @mod(m.tilt + 0.011 + 0.021 * a.band(0.5), std.math.tau);
+            m.pulse += (0.55 * a.low() + 0.45 * a.beat - m.pulse) * 0.35;
+            m.shine += (a.bright - m.shine) * 0.25;
+        }
+    }
+    @memset(cv.glow, 0);
+    const s: Solid = .{ .cv = cv, .scale = @min(ff(cv.w) * 0.5, ff(cv.h)) * 0.98, .shine = m.shine };
+    const n: usize = @intFromFloat(std.math.clamp(s.scale * 5, 144, 288));
+    if (gyro) {
+        s.ball(.{ 0, 0, 0, 0 }, 0.16 + 0.08 * m.pulse);
+        for (0..3) |ring| {
+            const radius = 0.38 + 0.25 * ff(ring);
+            const tilt = 0.55 + ff(ring) * 0.75 + m.tilt * (ff(ring) + 1);
+            const spin = if (ring == 1) -m.spin else m.spin + ff(ring);
+            for (0..n / 2) |i| {
+                const t = std.math.tau * ff(i) / ff(n / 2);
+                var p = [4]f32{ radius * @cos(t), radius * @sin(t), 0, 0 };
+                turn(&p, 1, 2, tilt);
+                turn(&p, 0, 1, spin);
+                s.ball(p, 0.073 + 0.026 * m.pulse);
+            }
+        }
+    } else {
+        for (0..n) |i| {
+            const t = std.math.tau * ff(i) / ff(n);
+            var p = [4]f32{ 0.25 * (@sin(t) + 2 * @sin(2 * t)), 0.25 * (@cos(t) - 2 * @cos(2 * t)), -0.32 * @sin(3 * t), 0 };
+            turn(&p, 1, 2, 0.16 * @cos(m.tilt));
+            turn(&p, 0, 2, 1.1 * @sin(m.tilt));
+            turn(&p, 0, 1, m.spin);
+            s.ball(p, 0.139 + 0.048 * m.pulse);
+        }
+    }
+    s.finish();
 }
 
 const Cover = struct {
@@ -900,6 +942,7 @@ fn cover(cv: *Canvas, m: *Motion, a: Audio, steps: usize, art: Art) void {
     const target: f32 = if (a.paused) 0 else a.level;
     for (0..steps) |_| m.glow += (target - m.glow) * 0.35;
     if (art.px.len == 0 or art.side == 0 or art.px.len < art.side * art.side) {
+        cv.clear();
         caption(cv, if (art.note.len > 0) art.note else "no cover");
         return;
     }
@@ -908,12 +951,12 @@ fn cover(cv: *Canvas, m: *Motion, a: Audio, steps: usize, art: Art) void {
     const s = @min(w, h);
     if (@abs(m.glow - m.exposure) > 0.2) m.exposure = @round(m.glow * 4) / 4;
     const c: Cover = .{ .art = art, .ox = (w - s) / 2, .oy = (h - s) / 2, .s = s, .gain = 0.9 + 0.25 * m.exposure };
-    const key = std.hash.Wyhash.hash(@as(u64, cv.w) << 32 | cv.h << 1 | 1, art.px) ^ @as(u32, @bitCast(c.gain));
-    if (key != m.cover_key) {
-        m.cover_key = key;
-        sharpCover(cv, c);
-    }
-    diffuse(cv, cv.*, Canvas.glowAt);
+    const key = std.hash.Wyhash.hash(art.side, art.px) ^ @as(u32, @bitCast(c.gain));
+    if (cv.cover_key.* == key) return;
+    cv.clear();
+    sharpCover(cv, c);
+    diffuse(cv);
+    cv.cover_key.* = key;
 }
 
 fn sharpCover(cv: *Canvas, c: Cover) void {
@@ -965,7 +1008,9 @@ const Arc = struct {
         return p + (q - p) * f;
     }
 
-    fn at(k: Arc, x: f32, y: f32) f32 {
+    fn at(k: Arc, dx: usize, dy: usize) f32 {
+        const x = ff(dx);
+        const y = ff(dy);
         const mid = (k.h - 1) / 2;
         if (k.a.paused) return if (@abs(y - mid) < 0.6) 0.3 else 0;
         const e = k.a.band(x / k.w);
@@ -983,6 +1028,7 @@ pub fn strip(cv: *Canvas, m: *Motion, a: Audio, tick: u64) void {
     const steps: usize = @intCast(@min(tick -% m.last_tick, 4));
     m.last_tick = tick;
     if (cv.w == 0 or cv.h == 0) return;
+    cv.clear();
     for (0..steps) |_| m.arc = wrap(m.arc + 0.04 + a.level * 0.12);
     const k: Arc = .{ .w = ff(cv.w * 2), .h = ff(cv.h * 4), .t = m.arc, .seed = @truncate(tick), .a = a };
     shade(cv, k, Arc.at);
@@ -1150,6 +1196,71 @@ test "every visualizer renders at every size without leaving the canvas" {
     }
 }
 
+test "a failed glow allocation leaves the canvas reusable" {
+    var bufs: Buffers = .{};
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    try testing.expectError(error.OutOfMemory, bufs.canvas(failing.allocator(), 32, 8));
+    try testing.expectEqual(0, bufs.cells.len);
+    defer bufs.deinit(testing.allocator);
+    _ = try bufs.canvas(testing.allocator, 32, 8);
+}
+
+test "crossing beams keep all dots and the brighter stroke" {
+    var bufs: Buffers = .{};
+    defer bufs.deinit(testing.allocator);
+    var cv = try bufs.canvas(testing.allocator, 1, 1);
+    cv.clear();
+    cv.beam(0, 0, 0, 3, 1);
+    cv.beam(-1, 1, 2, 1, 0.2);
+    try testing.expectEqual(Class.strong, cv.at(0, 0).class);
+    try testing.expectEqual(@as(u21, 0x2857), cv.at(0, 0).cp);
+}
+
+test "full scale peaks stay visible and the spectrum survives a resize" {
+    var bufs: Buffers = .{};
+    defer bufs.deinit(testing.allocator);
+    var m: Motion = .{};
+    const which = indexOf("bars", &.{}).?;
+    var a: Audio = .{ .paused = false, .beat = 1 };
+    a.bands[0] = 1;
+    var cv = try bufs.canvas(testing.allocator, 80, 12);
+    render(&cv, which, &.{}, &m, a, 4, .{});
+    try testing.expectEqual(Class.strong, cv.at(1, 0).class);
+    try testing.expectEqual(Class.none, cv.at(79, 0).class);
+    const frame = try testing.allocator.dupe(Cell, cv.cells);
+    defer testing.allocator.free(frame);
+    cv = try bufs.canvas(testing.allocator, 30, 6);
+    render(&cv, which, &.{}, &m, a, 4, .{});
+    try testing.expectEqual(Class.strong, cv.at(0, 0).class);
+    cv = try bufs.canvas(testing.allocator, 80, 12);
+    render(&cv, which, &.{}, &m, a, 4, .{});
+    try testing.expectEqualSlices(Cell, frame, cv.cells);
+}
+
+test "cached covers refresh after the footer, an art change and a resize" {
+    var bufs: Buffers = .{};
+    defer bufs.deinit(testing.allocator);
+    var m: Motion = .{};
+    const white: Art = .{ .px = &.{255}, .side = 1 };
+    var cv = try bufs.canvas(testing.allocator, 40, 10);
+    render(&cv, COVER, &.{}, &m, .{}, 1, white);
+    const frame = try testing.allocator.dupe(Cell, cv.cells);
+    defer testing.allocator.free(frame);
+    render(&cv, COVER, &.{}, &m, .{}, 2, white);
+    try testing.expectEqualSlices(Cell, frame, cv.cells);
+    cv = try bufs.canvas(testing.allocator, 30, 1);
+    strip(&cv, &m, .{}, 3);
+    cv = try bufs.canvas(testing.allocator, 40, 10);
+    render(&cv, COVER, &.{}, &m, .{}, 4, white);
+    try testing.expectEqualSlices(Cell, frame, cv.cells);
+    render(&cv, COVER, &.{}, &m, .{}, 5, .{ .px = &.{0}, .side = 1 });
+    for (cv.cells) |cell| try testing.expectEqual(Class.none, cell.class);
+    render(&cv, COVER, &.{}, &m, .{}, 6, white);
+    cv = try bufs.canvas(testing.allocator, 20, 5);
+    render(&cv, COVER, &.{}, &m, .{}, 7, white);
+    try testing.expect(cv.at(10, 2).class != .none);
+}
+
 test "motion survives a resize: the next frame continues from the same angle" {
     var bufs: Buffers = .{};
     defer bufs.deinit(testing.allocator);
@@ -1163,6 +1274,40 @@ test "motion survives a resize: the next frame continues from the same angle" {
     render(&cv, hc, &.{}, &m, a, 2, .{});
     try testing.expect(m.ay > before);
     try testing.expect(m.ay - before < 0.1);
+}
+
+test "knot and gyro use single-column ASCII, react to music and hold during pause" {
+    var bufs: Buffers = .{};
+    defer bufs.deinit(testing.allocator);
+    const hit: Audio = .{ .paused = false, .beat = 1, .bright = 1, .level = 1, .bands = @splat(1) };
+    for ([_][]const u8{ "knot", "gyro" }) |label| {
+        const which = indexOf(label, &.{}).?;
+        try testing.expectEqualStrings(label, name(which, &.{}));
+        var m: Motion = .{};
+        var cv = try bufs.canvas(testing.allocator, 76, 15);
+        render(&cv, which, &.{}, &m, hit, 4, .{});
+        var lit: usize = 0;
+        for (cv.cells) |c| {
+            try testing.expect(c.cp >= ' ' and c.cp <= '~');
+            if (c.cp != ' ') lit += 1;
+        }
+        try testing.expect(lit > 50);
+        const frame = try testing.allocator.dupe(Cell, cv.cells);
+        defer testing.allocator.free(frame);
+        cv = try bufs.canvas(testing.allocator, 26, 3);
+        render(&cv, which, &.{}, &m, hit, 4, .{});
+        cv = try bufs.canvas(testing.allocator, 76, 15);
+        render(&cv, which, &.{}, &m, .{}, 9, .{});
+        try testing.expectEqualSlices(Cell, frame, cv.cells);
+        var quiet: Motion = .{};
+        cv = try bufs.canvas(testing.allocator, 76, 15);
+        render(&cv, which, &.{}, &quiet, .{ .paused = false }, 4, .{});
+        try testing.expect(quiet.spin > 0 and m.spin > quiet.spin);
+        try testing.expect(m.pulse > quiet.pulse);
+        for (frame, cv.cells) |loud, soft| {
+            if (loud.cp != soft.cp) break;
+        } else return error.UnchangedFrame;
+    }
 }
 
 test "a paused visualizer barely moves" {
